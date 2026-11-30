@@ -56,6 +56,7 @@ public final class QuarkLiteHook implements IXposedHookLoadPackage {
                 }
             }
         }
+        if (Boolean.FALSE.equals(FLAGS.get("enabled"))) return false;
         Boolean value = FLAGS.get(key);
         if (value != null) return value;
         Boolean previous = LAST_GOOD_FLAGS.get(key);
@@ -78,7 +79,7 @@ public final class QuarkLiteHook implements IXposedHookLoadPackage {
         android.content.SharedPreferences mirror = null;
         if (context != null && TARGET.equals(context.getPackageName())) {
             try {
-                mirror = context.getSharedPreferences("quarkkill_cached_flags", 0);
+                mirror = context.getSharedPreferences("quarkkill_panel_cached_flags", 0);
             } catch (Throwable t) {
                 if (CONFIG_FAILURES.getAndIncrement() < 3)
                     XposedBridge.log("QuarkKill config mirror error: " + t);
@@ -132,12 +133,32 @@ public final class QuarkLiteHook implements IXposedHookLoadPackage {
         if (!TARGET.equals(lp.packageName) || !TARGET.equals(lp.processName)) return;
         // Successful injection is intentionally silent.
         hookToolbar(lp.classLoader);
+        try {
+            Class<?> novel = XposedHelpers.findClass(
+                "com.ucpro.feature.webwindow.NovelToolbarItemView", lp.classLoader);
+            XposedBridge.hookAllConstructors(novel, new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    if (!param.hasThrowable() && flag("novel") && param.thisObject instanceof View) {
+                        ((View) param.thisObject).setVisibility(View.GONE);
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            log("novel toolbar hook unavailable " + t);
+        }
+        hookSummerProgress(lp.classLoader);
+        hookCloudPlaybackHint(lp.classLoader);
+        hookHomeModules(lp.classLoader);
+        hookProfileCards(lp.classLoader);
+        hookLockedUiPreferences(lp.classLoader);
+        hookAutomaticUpdatePrompt(lp.classLoader);
         hookHome(lp.classLoader);
         hookActivityUi(lp.classLoader);
         hookSettingsEntry(lp.classLoader);
         hookHomeAttach(lp.classLoader);
         hookSearchBox(lp.classLoader);
         hookNetwork();
+        hookMainMenuRows(lp.classLoader);
         hookMenuDialog();
         hookQuickMenuWindows();
         installConfigRecovery();
@@ -192,6 +213,153 @@ public final class QuarkLiteHook implements IXposedHookLoadPackage {
             }
             log("toolbar methods=" + count);
         } catch (Throwable t) { log("toolbar class unavailable " + t); }
+    }
+
+    private static void hookSummerProgress(ClassLoader loader) {
+        try {
+            Class<?> progress = XposedHelpers.findClass(
+                "com.uc.application.novel.readerbusiness.opera.readtask.summer.ui.SummerVacationReadProgressView",
+                loader);
+            XposedBridge.hookAllConstructors(progress, new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    if (!param.hasThrowable() && flag("summer_task")) {
+                        ((View) param.thisObject).setVisibility(View.GONE);
+                    }
+                }
+            });
+            XposedHelpers.findAndHookMethod(progress, "onAttachedToWindow", new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    if (!param.hasThrowable() && flag("summer_task")) {
+                        ((View) param.thisObject).setVisibility(View.GONE);
+                    }
+                }
+            });
+        } catch (Throwable t) { log("summer progress hook unavailable " + t); }
+    }
+
+    private static void hookCloudPlaybackHint(ClassLoader loader) {
+        try {
+            Class<?> hint = XposedHelpers.findClass(
+                "com.ucpro.feature.video.player.view.NonBlockActionTipsView", loader);
+            XposedHelpers.findAndHookMethod(hint, "setTipsText", String.class, new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    if (param.hasThrowable() || !flag("cloud_play_hint")) return;
+                    View view = (View) param.thisObject;
+                    int resource = view.getResources().getIdentifier(
+                        "video_save_to_cloud_tip", "string", TARGET);
+                    if (resource != 0 && view.getResources().getString(resource).equals(param.args[0])) {
+                        view.setVisibility(View.GONE);
+                    }
+                }
+            });
+        } catch (Throwable t) { log("cloud playback hint hook unavailable " + t); }
+    }
+
+    private static void hookHomeModules(ClassLoader loader) {
+        java.util.Set<String> hiddenTitles = new java.util.HashSet<>(java.util.Arrays.asList(
+            "生成创作", "高效办公", "学习教育", "个性解读", "边界生活", "夸克日报"));
+        try {
+            Class<?> adapter = XposedHelpers.findClass(
+                "com.ucpro.feature.navigation.view.LauncherGridAdapter", loader);
+            Class<?> widget = XposedHelpers.findClass(
+                "com.ucpro.feature.navigation.view.WidgetInfo", loader);
+            Method displayTitle = widget.getMethod("getDisplayTitle");
+            Method title = widget.getMethod("getTitle");
+            XposedHelpers.findAndHookMethod(adapter, "f", List.class, new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) {
+                    if (!flag("home_modules") || !(param.args[0] instanceof List<?>)) return;
+                    List<Object> visible = new ArrayList<>();
+                    for (Object item : (List<?>) param.args[0]) {
+                        try {
+                            if (widget.isInstance(item) &&
+                                (hiddenTitles.contains(displayTitle.invoke(item)) ||
+                                 hiddenTitles.contains(title.invoke(item)))) continue;
+                        } catch (ReflectiveOperationException e) {
+                            log("navigation title lookup failed " + e.getClass().getSimpleName());
+                        }
+                        visible.add(item);
+                    }
+                    param.args[0] = visible;
+                }
+            });
+        } catch (Throwable t) { log("home module filter unavailable " + t); }
+    }
+
+    private static void hookProfileCards(ClassLoader loader) {
+        java.util.Set<String> cardConfigs = new java.util.HashSet<>(java.util.Arrays.asList(
+            "cms_user_center_bussiness_banner_config",
+            "cms_user_center_welfare_config",
+            "cms_user_center_welfare_farm_new_config"));
+        try {
+            Class<?> cms = XposedHelpers.findClass("com.uc.sdk.cms.d", loader);
+            XC_MethodHook hideCards = new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) {
+                    if (cardConfigs.contains(param.args[0]) && flag("profile_cards")) {
+                        param.setResult("");
+                        android.util.Log.i("QuarkKillProfile", "Filtered card config: " + param.args[0]);
+                    }
+                }
+            };
+            XposedHelpers.findAndHookMethod(cms, "getDataConfigJson", String.class, hideCards);
+            XposedHelpers.findAndHookMethod(cms, "getOriginCMSDataJson", String.class, hideCards);
+            XposedHelpers.findAndHookMethod(cms, "getParamConfig", String.class, String.class,
+                new XC_MethodHook() {
+                    @Override protected void afterHookedMethod(MethodHookParam param) {
+                        if (param.hasThrowable() || !flag("profile_cards")) return;
+                        String key = (String) param.args[0];
+                        if (cardConfigs.contains(key)) {
+                            param.setResult("");
+                        } else if ("cms_quark_user_center_novel_card_enable".equals(key)) {
+                            Object value = param.getResult();
+                            if ("true".equalsIgnoreCase(String.valueOf(value))) param.setResult("false");
+                            else if ("1".equals(value)) param.setResult("0");
+                            else return;
+                        } else {
+                            return;
+                        }
+                        android.util.Log.i("QuarkKillProfile", "Filtered card config: " + key);
+                    }
+                });
+        } catch (Throwable t) { log("profile card filter unavailable " + t); }
+    }
+
+    private static void hookLockedUiPreferences(ClassLoader loader) {
+        java.util.Set<String> keys = new java.util.HashSet<>(java.util.Arrays.asList(
+            "setting_ai_task_setting", "setting_screenshot_tools_setting",
+            "setting_recent_navi_setting"));
+        try {
+            Class<?> preferences = XposedHelpers.findClass("mv3.a", loader);
+            XposedHelpers.findAndHookMethod(preferences, "a", String.class, boolean.class,
+                new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam param) {
+                        if (keys.contains(param.args[0]) && flag("lock_ui_settings")) {
+                            param.setResult(false);
+                        }
+                    }
+                });
+            XposedHelpers.findAndHookMethod(preferences, "g", String.class, boolean.class,
+                new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam param) {
+                        if (keys.contains(param.args[0]) && flag("lock_ui_settings")) {
+                            param.setResult(null);
+                        }
+                    }
+                });
+        } catch (Throwable t) { log("settings lock hooks unavailable " + t); }
+    }
+
+    private static void hookAutomaticUpdatePrompt(ClassLoader loader) {
+        try {
+            Class<?> controller = XposedHelpers.findClass(
+                "com.ucpro.feature.upgrade.UpgradeController", loader);
+            Class<?> result = XposedHelpers.findClass("al3.c", loader);
+            XposedHelpers.findAndHookMethod(controller, "lambda$onCreate$0", int.class, result,
+                new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam param) {
+                        if (flag("update")) param.setResult(null);
+                    }
+                });
+        } catch (Throwable t) { log("automatic upgrade prompt hook unavailable " + t); }
     }
 
     private static String itemKey(Object item) {
@@ -797,6 +965,49 @@ public final class QuarkLiteHook implements IXposedHookLoadPackage {
             });
             log("menu-window PopupWindow hooks installed");
         } catch (Throwable t) { log("menu-window PopupWindow hook failed " + t); }
+    }
+
+    private static void hookMainMenuRows(ClassLoader loader) {
+        try {
+            Class<?> panel = XposedHelpers.findClass(
+                "com.ucpro.feature.mainmenu.MenuContentPanel", loader);
+            Class<?> item = XposedHelpers.findClass("com.ucpro.feature.mainmenu.e", loader);
+            Class<?> row = java.lang.reflect.Array.newInstance(item, 0).getClass();
+            Method itemId = item.getMethod("k");
+            XposedHelpers.findAndHookMethod(panel, "d", row, new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) {
+                    if (!(param.args[0] instanceof Object[]) || !flag("novel")) return;
+                    Object[] items = (Object[]) param.args[0];
+                    Object[] filtered = items.clone();
+                    int kept = 0;
+                    try {
+                        for (Object entry : items) {
+                            // Both 1195 menu variants use action 0x34 for the novel shortcut.
+                            if (entry != null && ((Integer) itemId.invoke(entry)) == 0x34) continue;
+                            filtered[kept++] = entry;
+                        }
+                    } catch (ReflectiveOperationException e) {
+                        log("quick-menu action lookup failed " + e.getClass().getSimpleName());
+                        return;
+                    }
+                    if (kept != items.length) {
+                        param.args[0] = java.util.Arrays.copyOf(filtered, kept);
+                        param.setObjectExtra("quarkkill.menu.kept", kept);
+                        android.util.Log.i("QuarkKillMenu", "Removed novel action before binding");
+                    }
+                }
+
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    Object kept = param.getObjectExtra("quarkkill.menu.kept");
+                    Object result = param.getResult();
+                    if (!(kept instanceof Integer) || (Integer) kept <= 0 ||
+                        !(result instanceof ViewGroup)) return;
+                    try {
+                        XposedHelpers.callMethod(result, "setMaxItemCount", kept);
+                    } catch (Throwable t) { log("menu row spacing failed " + t); }
+                }
+            });
+        } catch (Throwable t) { log("main menu row filter unavailable " + t); }
     }
 
     private static void hookMenuDialog() {

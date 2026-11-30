@@ -10,46 +10,139 @@ import com.google.zxing.common.BitMatrix;
 import android.view.*;
 import android.widget.*;
 public final class SettingsActivity extends Activity {
- private final String[][] sections={
-  {"首页精简","plus","ai","swipe"},
-  {"搜索与菜单","novel","cloud"},
-  {"广告与推广","dns","webads"},
-  {"界面与维护","diagnostic"}
- };
- private final String[] names={"隐藏搜索框加号","隐藏搜索框语音","隐藏搜索框相机","隐藏首页 AI 入口","禁止左滑进入 AI","隐藏双模式指示点","隐藏搜索结果页语音","隐藏小说／书城入口","隐藏网盘推广入口","隐藏其他快捷入口","拦截广告域名","过滤网页广告请求","屏蔽开屏广告","屏蔽摇一摇跳转","隐藏会员推广提示","隐藏非必要更新推荐","详细调试日志"};
- private int index(String key){for(int i=0;i<LiteConfigProvider.KEYS.length;i++)if(LiteConfigProvider.KEYS[i].equals(key))return i;return -1;}
- private int dp(float n){return (int)(n*getResources().getDisplayMetrics().density+0.5f);}
- @Override public void onCreate(Bundle b){super.onCreate(b);render();new Handler(Looper.getMainLooper()).postDelayed(this::launchSupportSafely,350);}
- private void render(){
-  ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);
-  LinearLayout root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);root.setPadding(dp(20),dp(20),dp(20),dp(30));root.setBackgroundColor(Color.rgb(248,249,252));
-  scroll.addView(root);setContentView(scroll);
-  TextView title=new TextView(this);title.setText("Quark Kill");title.setTextSize(27);title.setTextColor(Color.rgb(28,35,48));title.setTypeface(null,android.graphics.Typeface.BOLD);root.addView(title);
-  TextView sub=new TextView(this);sub.setText("功能精简设置 · 更改后请强制停止并重新打开夸克");sub.setTextSize(13);sub.setTextColor(Color.DKGRAY);root.addView(sub);
-  for(String[] section:sections){
-   TextView heading=new TextView(this);heading.setText(section[0]);heading.setTextSize(17);heading.setTypeface(null,android.graphics.Typeface.BOLD);heading.setTextColor(Color.rgb(42,55,83));heading.setPadding(0,dp(24),0,dp(9));root.addView(heading);
-   for(int j=1;j<section.length;j++){
-    String key=section[j];int idx=index(key);if(idx<0)continue;
-    LinearLayout row=new LinearLayout(this);row.setGravity(Gravity.CENTER_VERTICAL);row.setPadding(dp(10),dp(8),dp(6),dp(8));row.setBackgroundColor(Color.WHITE);
-    TextView name=new TextView(this);name.setText("plus".equals(key)?"隐藏搜索框小插件（同时隐藏语音和相机）":("swipe".equals(key)?"禁止左滑进入 AI（同时隐藏模式指示点）":("cloud".equals(key)?"隐藏首页底栏网盘按钮":("dns".equals(key)?"禁止检测和谐网址(待实现)":("webads".equals(key)?"实验性网页请求过滤":names[idx])))));name.setTextSize(14);name.setTextColor(Color.rgb(34,40,52));
-    row.addView(name,new LinearLayout.LayoutParams(0,dp(48),1));
-    Switch toggle=new Switch(this);
-    toggle.setChecked(getSharedPreferences("flags",0).getBoolean(key,false));
-    toggle.setOnCheckedChangeListener((button,checked)->{
-     android.content.SharedPreferences.Editor edit=getSharedPreferences("flags",0).edit().putBoolean(key,checked);
-     if("plus".equals(key)){edit.putBoolean("voice",checked).putBoolean("camera",checked);}
-     if("swipe".equals(key)){edit.putBoolean("dots",checked);}
-     edit.apply();
-    });
-    row.addView(toggle);root.addView(row);
-    View sep=new View(this);sep.setBackgroundColor(Color.rgb(237,239,244));root.addView(sep,new LinearLayout.LayoutParams(-1,dp(1)));
-   }
-  }
-  Button reset=new Button(this);reset.setText("全部恢复关闭");reset.setOnClickListener(v->new AlertDialog.Builder(this).setTitle("恢复默认设置").setMessage("将关闭所有精简功能，重新打开夸克后生效。").setNegativeButton("取消",null).setPositiveButton("恢复", (d,w)->{getSharedPreferences("flags",0).edit().clear().apply();render();}).show());root.addView(reset);
-  Button support=new Button(this);support.setText("支持作者 · 自愿打赏");support.setOnClickListener(v->showSupportDialog());root.addView(support);
+ private static final int INK = Color.rgb(25, 38, 51);
+ private static final int MUTED = Color.rgb(79, 96, 110);
+ private static final String TARGET_VERSION = "10.22.0.1195";
+ private int dp(float n) {return Math.round(n * getResources().getDisplayMetrics().density);}
+
+ @Override protected void onResume() {
+  super.onResume();
+  render();
  }
- private void launchSupportSafely(){
-  try{showSupportDialog();}catch(Throwable t){android.util.Log.e("QuarkKill","Donation dialog failed",t);}
+
+ private void render() {
+  ScrollView scroll = new ScrollView(this);
+  scroll.setFillViewport(true);
+  LinearLayout root = new LinearLayout(this);
+  root.setOrientation(LinearLayout.VERTICAL);
+  root.setPadding(dp(20), dp(20), dp(20), dp(28));
+  root.setBackgroundColor(Color.rgb(246, 249, 250));
+  scroll.addView(root);
+  setContentView(scroll);
+
+  TextView title = panelText("Quark Kill", 30, INK);
+  title.setTypeface(null, android.graphics.Typeface.BOLD);
+  root.addView(title);
+  root.addView(panelText("模块控制面板", 16, MUTED));
+  root.addView(statusCard());
+
+  LinearLayout general = section(root, "模块");
+  addSwitch(general, "enabled", "总开关", "控制下方功能，保留各项设置。", true);
+
+  LinearLayout home = section(root, "首页与导航");
+  addSwitch(home, "plus", "隐藏搜索框小插件", "同时隐藏首页搜索框的语音和相机入口。", false);
+  addSwitch(home, "ai", "隐藏首页 AI 入口", "隐藏首页部分 AI 控件。", false);
+  addSwitch(home, "swipe", "禁止左滑进入 AI", "同时隐藏双模式指示点。", false);
+  addSwitch(home, "novel", "隐藏小说和书城入口", "适配新版首页工具栏的小说控件。", false);
+  addSwitch(home, "cloud", "隐藏底栏网盘入口", "仅调整首页显示。", false);
+  addSwitch(home, "home_modules", "过滤首页导航模块", "隐藏生成创作、高效办公、学习教育、个性解读、边界生活和夸克日报。", false);
+
+  LinearLayout profile = section(root, "我的");
+  addSwitch(profile, "profile_cards", "过滤我的页面卡片（实验）", "处理推广横幅、福利与农场组合区和我的小说。", false);
+
+  LinearLayout preferences = section(root, "夸克设置");
+  addSwitch(preferences, "lock_ui_settings", "锁定普通界面偏好", "将 AI 任务、截图工具和最近导航设为关闭。", false);
+  addSwitch(preferences, "update", "隐藏自动升级推荐", "仅处理已确认的自动升级弹窗入口。", false);
+
+  LinearLayout extras = section(root, "阅读与播放");
+  addSwitch(extras, "summer_task", "隐藏夏日阅读任务悬浮窗", "隐藏阅读页的夏日任务进度控件。", false);
+  addSwitch(extras, "cloud_play_hint", "隐藏播放器网盘推荐", "隐藏「网络不佳，收藏至网盘流畅播放吧」提示。", false);
+
+  LinearLayout web = section(root, "广告与诊断");
+  addSwitch(web, "dns", "过滤已知广告域名", "仅匹配已有广告规则，覆盖 Java DNS 路径。", false);
+  addSwitch(web, "webads", "实验性网页广告过滤", "仅覆盖经过 Android WebViewClient 的请求。", false);
+  addSwitch(web, "diagnostic", "详细调试日志", "用于排查模块和夸克的兼容问题。", false);
+
+  Button reset = new Button(this);
+  reset.setText("恢复默认");
+  reset.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("恢复默认设置")
+      .setMessage("清除自定义开关设置。")
+      .setNegativeButton("取消", null)
+      .setPositiveButton("恢复", (dialog, which) -> {
+       getSharedPreferences("flags", MODE_PRIVATE).edit().clear().apply();
+       render();
+      }).show());
+  root.addView(reset);
+  Button support = new Button(this);
+  support.setText("支持作者 · 自愿打赏");
+  support.setOnClickListener(v -> showSupportDialog());
+  root.addView(support);
+ }
+
+ private TextView panelText(String value, int size, int color) {
+  TextView view = new TextView(this);
+  view.setText(value);
+  view.setTextSize(size);
+  view.setTextColor(color);
+  return view;
+ }
+
+ private LinearLayout statusCard() {
+  LinearLayout card = new LinearLayout(this);
+  card.setOrientation(LinearLayout.VERTICAL);
+  card.setPadding(dp(14), dp(12), dp(14), dp(12));
+  card.setBackgroundColor(Color.rgb(224, 240, 239));
+  String installed;
+  try {
+   installed = getPackageManager().getPackageInfo("com.quark.browser", 0).versionName;
+  } catch (android.content.pm.PackageManager.NameNotFoundException e) {
+   installed = "未安装或不可见";
+  }
+  card.addView(panelText("目标版本 " + TARGET_VERSION + " · 本机 " + installed, 14, INK));
+  long lastRead = getSharedPreferences("status", MODE_PRIVATE).getLong("lastRead", 0L);
+  if (lastRead > 0) {
+   String time = android.text.format.DateUtils.getRelativeTimeSpanString(lastRead).toString();
+   card.addView(panelText("夸克最近读取模块配置 · " + time, 13, MUTED));
+  } else {
+   card.addView(panelText("尚未收到夸克读取配置的记录", 13, MUTED));
+  }
+  card.addView(panelText("在 LSPosed 启用模块并勾选夸克。更改设置后重新打开夸克。", 13, MUTED));
+  return card;
+ }
+
+ private LinearLayout section(LinearLayout root, String heading) {
+  TextView title = panelText(heading, 17, INK);
+  title.setPadding(0, dp(20), 0, dp(8));
+  root.addView(title);
+  LinearLayout group = new LinearLayout(this);
+  group.setOrientation(LinearLayout.VERTICAL);
+  group.setBackgroundColor(Color.WHITE);
+  root.addView(group);
+  return group;
+ }
+
+ private void addSwitch(LinearLayout group, String key, String title, String details, boolean fallback) {
+  LinearLayout row = new LinearLayout(this);
+  row.setGravity(Gravity.CENTER_VERTICAL);
+  row.setMinimumHeight(dp(64));
+  row.setPadding(dp(12), dp(8), dp(12), dp(8));
+  LinearLayout copy = new LinearLayout(this);
+  copy.setOrientation(LinearLayout.VERTICAL);
+  copy.addView(panelText(title, 16, INK));
+  copy.addView(panelText(details, 13, MUTED));
+  row.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));
+  Switch toggle = new Switch(this);
+  toggle.setContentDescription(title);
+  SharedPreferences prefs = getSharedPreferences("flags", MODE_PRIVATE);
+  toggle.setChecked(prefs.getBoolean(key, fallback));
+  toggle.setOnCheckedChangeListener((button, checked) -> {
+   SharedPreferences.Editor edit = prefs.edit().putBoolean(key, checked);
+   if ("plus".equals(key)) edit.putBoolean("voice", checked).putBoolean("camera", checked);
+   if ("swipe".equals(key)) edit.putBoolean("dots", checked);
+   edit.apply();
+  });
+  row.addView(toggle);
+  group.addView(row);
  }
  private TextView label(String value,int size){
   TextView t=new TextView(this);t.setText(value);t.setTextSize(size);

@@ -4,9 +4,9 @@ import android.database.*;
 import android.net.Uri;
 public final class LiteConfigProvider extends ContentProvider {
  private static final java.util.concurrent.atomic.AtomicInteger ERRORS=new java.util.concurrent.atomic.AtomicInteger();
- public static final String AUTH="dev.quark.kill.config";
- public static final String[] KEYS={"plus","voice","camera","ai","swipe","dots","resultvoice","novel","cloud","shortcuts","dns","webads","splash","shake","upsell","update","diagnostic"};
- public static final boolean[] DEFAULTS={false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false};
+ public static final String AUTH="dev.quark.kill.panel.config";
+ public static final String[] KEYS={"enabled","plus","voice","camera","ai","swipe","dots","resultvoice","novel","cloud","shortcuts","dns","webads","splash","shake","upsell","update","diagnostic","summer_task","cloud_play_hint","home_modules","lock_ui_settings","profile_cards"};
+ public static final boolean[] DEFAULTS={true,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false};
  public static Boolean readNullable(Context context,String key){
   if(context==null)return null;
   try(Cursor c=context.getContentResolver().query(Uri.parse("content://"+AUTH+"/flags"),new String[]{key},null,null,null)){
@@ -31,6 +31,10 @@ public final class LiteConfigProvider extends ContentProvider {
    int idx=0;
    for(int j=0;j<KEYS.length;j++)if(KEYS[j].equals(projection[i])){idx=j;break;}
    row[i]=prefs.getBoolean(projection[i],DEFAULTS[idx])?1:0;
+  }
+  if ("com.quark.browser".equals(getCallingPackage())) {
+   getContext().getSharedPreferences("status", Context.MODE_PRIVATE).edit()
+       .putLong("lastRead", System.currentTimeMillis()).apply();
   }
   cursor.addRow(row);return cursor;
  }
