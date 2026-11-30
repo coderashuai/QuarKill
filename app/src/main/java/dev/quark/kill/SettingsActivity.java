@@ -57,8 +57,10 @@ public final class SettingsActivity extends Activity {
   LinearLayout extras = section(root, "阅读与播放");
   addSwitch(extras, "summer_task", "隐藏夏日阅读任务悬浮窗", "隐藏阅读页的夏日任务进度控件。", false);
   addSwitch(extras, "cloud_play_hint", "隐藏播放器网盘推荐", "隐藏「网络不佳，收藏至网盘流畅播放吧」提示。", false);
+  addSwitch(extras, "unlock_av", "解锁画质音效", "普通/未登录用户也可使用 SVIP 高清画质（至臻影音）与智能音效（清晰人声）。版本相关，可能失效。", false);
 
   LinearLayout web = section(root, "广告与诊断");
+  addSwitch(web, "block_security", "违规域名拦截绕过", "禁用夸克 URL 安全扫描/封禁页/黑名单/重定向，关闭 MSL 网络层总开关。实验性，版本相关。", false);
   addSwitch(web, "dns", "过滤已知广告域名", "仅匹配已有广告规则，覆盖 Java DNS 路径。", false);
   addSwitch(web, "webads", "实验性网页广告过滤", "仅覆盖经过 Android WebViewClient 的请求。", false);
   addSwitch(web, "diagnostic", "详细调试日志", "用于排查模块和夸克的兼容问题。", false);

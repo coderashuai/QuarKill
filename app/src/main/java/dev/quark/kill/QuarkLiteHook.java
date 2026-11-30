@@ -29,8 +29,11 @@ import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
-/** Quark 10.19 experimental UI-only module. No entitlement, security or network bypass. */
+/** Quark experimental UI + selective runtime hooks module (LSPosed). */
 public final class QuarkLiteHook implements IXposedHookLoadPackage {
+    private static final ThreadLocal<Boolean> sInVideoLoginGate = new ThreadLocal<Boolean>() {
+        @Override protected Boolean initialValue() { return Boolean.FALSE; }
+    };
     private static final String TARGET = "com.quark.browser";
     private static final AtomicInteger LOGS = new AtomicInteger();
     private static final AtomicInteger PLUS_MISSES = new AtomicInteger();
@@ -161,7 +164,145 @@ public final class QuarkLiteHook implements IXposedHookLoadPackage {
         hookMainMenuRows(lp.classLoader);
         hookMenuDialog();
         hookQuickMenuWindows();
+        hookBlockSecurity(lp.classLoader);
+        hookUnlockAv(lp.classLoader);
         installConfigRecovery();
+    }
+
+    /** 违规域名拦截绕过：URL 安全扫描 / 封禁页 / 黑名单 / 重定向 + MSL 网络层。移植自 QuarkHook，类名随夸克版本变化可能失效。 */
+    private static void hookBlockSecurity(ClassLoader cl) {
+        // UrlScanManager: void return → null, boolean → false
+        try {
+            Class<?> urlScan = XposedHelpers.findClass("com.ucpro.feature.urlsecurity.UrlScanManager", cl);
+            XposedBridge.hookAllMethods(urlScan, "u", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam p) {
+                    if (flag("block_security")) p.setResult(null);
+                }
+            });
+            XposedBridge.hookAllMethods(urlScan, "p", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam p) {
+                    if (flag("block_security")) p.setResult(false);
+                }
+            });
+        } catch (Throwable t) { log("UrlScanManager hook unavailable " + t); }
+        try {
+            XposedBridge.hookAllMethods(
+                XposedHelpers.findClass("com.ucpro.feature.webwindow.webview.qualitydetect.c", cl),
+                "e", new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam p) {
+                        if (flag("block_security")) p.setResult(false);
+                    }
+                });
+        } catch (Throwable t) { log("qualitydetect.c#e hook unavailable " + t); }
+        try {
+            XposedBridge.hookAllMethods(
+                XposedHelpers.findClass("com.ucpro.feature.webwindow.nezha.plugin.f0", cl),
+                "f", new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam p) {
+                        if (flag("block_security")) p.setResult(null);
+                    }
+                });
+        } catch (Throwable t) { log("nezha.plugin.f0#f hook unavailable " + t); }
+
+        // MSL / Unet missile layer
+        try {
+            Class<?> builder = XposedHelpers.findClass("com.uc.base.net.unet.impl.UnetEngineFactory$Builder", cl);
+            final java.lang.reflect.Method[] missileSetter = new java.lang.reflect.Method[1];
+            final java.util.concurrent.atomic.AtomicBoolean once = new java.util.concurrent.atomic.AtomicBoolean(false);
+            XposedBridge.hookAllMethods(builder, "nativeInit", new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam p) {
+                    if (!flag("block_security") || !once.compareAndSet(false, true)) return;
+                    try {
+                        if (missileSetter[0] == null) {
+                            Method m = XposedHelpers.findClass(
+                                "com.alibaba.mbg.unet.internal.UNetSettingsJni", cl)
+                                .getDeclaredMethod("native_set_missile_enable", boolean.class);
+                            m.setAccessible(true);
+                            missileSetter[0] = m;
+                        }
+                        missileSetter[0].invoke(null, false);
+                    } catch (Throwable t) { log("missile disable failed " + t); }
+                }
+            });
+        } catch (Throwable t) { log("UnetEngineFactory nativeInit hook unavailable " + t); }
+        try {
+            XposedHelpers.findAndHookMethod("com.uc.base.net.unet.impl.c5", cl, "set", long.class,
+                new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam p) {
+                        if (flag("block_security")) p.args[0] = 0L;
+                    }
+                });
+        } catch (Throwable t) { log("unet c5.set hook unavailable " + t); }
+        for (String name : new String[]{"com.uc.base.net.unet.impl.d5", "com.uc.base.net.unet.impl.e5"}) {
+            try {
+                XposedHelpers.findAndHookMethod(name, cl, "set", Object.class, new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam p) {
+                        if (flag("block_security")) p.setResult(null);
+                    }
+                });
+            } catch (Throwable t) { log(name + ".set hook unavailable " + t); }
+        }
+    }
+
+    /** 解锁画质音效：SVIP 分辨率 / 会员判断 / 游客弹窗 / 视频登录门闸。移植自 QuarkHook，类名随版本变化可能失效。 */
+    private static void hookUnlockAv(ClassLoader cl) {
+        try {
+            XposedBridge.hookAllMethods(
+                XposedHelpers.findClass("com.ucpro.feature.video.player.resolution.b", cl),
+                "i", new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam p) {
+                        if (flag("unlock_av")) p.setResult(true);
+                    }
+                });
+        } catch (Throwable t) { log("resolution.b#i unlock unavailable " + t); }
+
+        try {
+            Class<?> member = XposedHelpers.findClass("com.ucpro.feature.clouddrive.member.MemberModel", cl);
+            for (String m : new String[]{"w", "A", "x", "v"}) {
+                try {
+                    XposedBridge.hookAllMethods(member, m, new XC_MethodHook() {
+                        @Override protected void beforeHookedMethod(MethodHookParam p) {
+                            if (flag("unlock_av")) p.setResult(true);
+                        }
+                    });
+                } catch (Throwable ignored) {}
+            }
+        } catch (Throwable t) { log("MemberModel unlock unavailable " + t); }
+
+        try {
+            Class<?> k1 = XposedHelpers.findClass("com.quark.kmp.kmp_clouddrive.video.util.k1", cl);
+            for (String m : new String[]{"e", "f"}) {
+                XposedBridge.hookAllMethods(k1, m, new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam p) {
+                        if (flag("unlock_av")) p.setResult(false);
+                    }
+                });
+            }
+        } catch (Throwable t) { log("kmp guest dialog hook unavailable " + t); }
+
+        try {
+            XposedBridge.hookAllMethods(
+                XposedHelpers.findClass("com.ucpro.feature.video.y", cl),
+                "run", new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam p) {
+                        if (flag("unlock_av")) sInVideoLoginGate.set(Boolean.TRUE);
+                    }
+                    @Override protected void afterHookedMethod(MethodHookParam p) {
+                        sInVideoLoginGate.set(Boolean.FALSE);
+                    }
+                });
+        } catch (Throwable t) { log("video.y.run login-gate unavailable " + t); }
+
+        try {
+            XposedBridge.hookAllMethods(
+                XposedHelpers.findClass("com.ucpro.feature.account.AccountManager", cl),
+                "isLogin", new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam p) {
+                        if (flag("unlock_av") && Boolean.TRUE.equals(sInVideoLoginGate.get()))
+                            p.setResult(Boolean.TRUE);
+                    }
+                });
+        } catch (Throwable t) { log("AccountManager.isLogin gate unavailable " + t); }
     }
 
     // Re-read settings after application initialization. Cold-start reads can fail

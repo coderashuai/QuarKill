@@ -5,8 +5,8 @@ import android.net.Uri;
 public final class LiteConfigProvider extends ContentProvider {
  private static final java.util.concurrent.atomic.AtomicInteger ERRORS=new java.util.concurrent.atomic.AtomicInteger();
  public static final String AUTH="dev.quark.kill.panel.config";
- public static final String[] KEYS={"enabled","plus","voice","camera","ai","swipe","dots","resultvoice","novel","cloud","shortcuts","dns","webads","splash","shake","upsell","update","diagnostic","summer_task","cloud_play_hint","home_modules","lock_ui_settings","profile_cards"};
- public static final boolean[] DEFAULTS={true,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false};
+ public static final String[] KEYS={"enabled","plus","voice","camera","ai","swipe","dots","resultvoice","novel","cloud","shortcuts","dns","webads","splash","shake","upsell","update","diagnostic","summer_task","cloud_play_hint","home_modules","lock_ui_settings","profile_cards","block_security","unlock_av"};
+ public static final boolean[] DEFAULTS={true,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false};
  public static Boolean readNullable(Context context,String key){
   if(context==null)return null;
   try(Cursor c=context.getContentResolver().query(Uri.parse("content://"+AUTH+"/flags"),new String[]{key},null,null,null)){
