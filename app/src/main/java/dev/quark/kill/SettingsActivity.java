@@ -36,32 +36,48 @@ public final class SettingsActivity extends Activity {
   root.addView(panelText("模块控制面板", 16, MUTED));
   root.addView(statusCard());
 
-  LinearLayout general = section(root, "模块");
-  addSwitch(general, "enabled", "总开关", "控制下方功能，保留各项设置。", true);
+  LiteConfigProvider.migrate(this);
+  LinearLayout general = section(root, "模块设置");
+  addSwitch(general, "enabled", "模块总开关", "暂停所有功能并保留单项设置。");
+  addSwitch(general, "diagnostic", "详细调试日志", "在 LSPosed 日志中记录模块处理事件。");
 
-  LinearLayout home = section(root, "首页与导航");
-  addSwitch(home, "plus", "隐藏搜索框小插件", "同时隐藏首页搜索框的语音和相机入口。", false);
-  addSwitch(home, "ai", "隐藏首页 AI 入口", "隐藏首页部分 AI 控件。", false);
-  addSwitch(home, "swipe", "禁止左滑进入 AI", "同时隐藏双模式指示点。", false);
-  addSwitch(home, "novel", "隐藏小说和书城入口", "适配新版首页工具栏的小说控件。", false);
-  addSwitch(home, "cloud", "隐藏底栏网盘入口", "仅调整首页显示。", false);
-  addSwitch(home, "home_modules", "过滤首页导航模块", "隐藏生成创作、高效办公、学习教育、个性解读、边界生活和夸克日报。", false);
+  LinearLayout home = section(root, "首页精简");
+  addSwitch(home, "plus", "隐藏搜索框小插件", "隐藏搜索框加号。");
+  addSwitch(home, "voice", "隐藏语音搜索", "隐藏首页语音入口。");
+  addSwitch(home, "camera", "隐藏相机入口", "隐藏首页扫码与相机入口。");
+  addSwitch(home, "ai", "隐藏 AI 入口", "隐藏首页 AI 任务入口和引导气泡。");
+  addSwitch(home, "swipe", "禁止左滑进入 AI", "在首页拦截左向切换手势。");
+  addSwitch(home, "dots", "隐藏双模式指示点", "隐藏首页双模式指示器。");
+  addSwitch(home, "novel", "禁用书城入口", "过滤书城工具栏、导航网格和快捷菜单入口。");
+  addSwitch(home, "cloud", "隐藏底栏网盘入口", "隐藏首页底栏网盘入口。");
+  addSwitch(home, "home_modules", "首页模块过滤", "隐藏生成创作、高效办公、学习教育、个性解读、边界生活和夸克日报。");
 
-  LinearLayout profile = section(root, "我的");
-  addSwitch(profile, "profile_cards", "过滤我的页面卡片（实验）", "处理推广横幅、福利与农场组合区和我的小说。", false);
+  LinearLayout profile = section(root, "我的页面");
+  addSwitch(profile, "profile_ads", "我的页面广告清除", "隐藏个人中心推广横幅。");
+  addSwitch(profile, "profile_welfare", "福利中心隐藏", "隐藏独立福利中心。");
+  addSwitch(profile, "profile_welfare_farm", "福利与农场组合区域隐藏", "隐藏福利与农场合并卡片。");
+  addSwitch(profile, "profile_novel", "我的小说入口隐藏", "关闭个人中心小说卡片。");
 
-  LinearLayout preferences = section(root, "夸克设置");
-  addSwitch(preferences, "lock_ui_settings", "锁定普通界面偏好", "将 AI 任务、截图工具和最近导航设为关闭。", false);
-  addSwitch(preferences, "update", "隐藏自动升级推荐", "仅处理已确认的自动升级弹窗入口。", false);
+  LinearLayout preferences = section(root, "设置功能");
+  addSwitch(preferences, "lock_ai_tasks", "锁定 AI 任务设置", "将 AI 任务偏好固定为关闭。");
+  addSwitch(preferences, "lock_screenshot_tools", "锁定截图工具设置", "将截图工具偏好固定为关闭。");
+  addSwitch(preferences, "lock_recent_navigation", "锁定最近导航设置", "将最近导航偏好固定为关闭。");
+  addSwitch(preferences, "update", "隐藏升级推荐", "隐藏自动升级推荐弹窗。");
 
-  LinearLayout extras = section(root, "阅读与播放");
-  addSwitch(extras, "summer_task", "隐藏夏日阅读任务悬浮窗", "隐藏阅读页的夏日任务进度控件。", false);
-  addSwitch(extras, "cloud_play_hint", "隐藏播放器网盘推荐", "隐藏「网络不佳，收藏至网盘流畅播放吧」提示。", false);
+  LinearLayout reading = section(root, "阅读功能");
+  addSwitch(reading, "summer_task", "移除夏日任务悬浮窗", "隐藏阅读页的夏日任务进度控件。");
 
-  LinearLayout web = section(root, "广告与诊断");
-  addSwitch(web, "dns", "过滤已知广告域名", "仅匹配已有广告规则，覆盖 Java DNS 路径。", false);
-  addSwitch(web, "webads", "实验性网页广告过滤", "仅覆盖经过 Android WebViewClient 的请求。", false);
-  addSwitch(web, "diagnostic", "详细调试日志", "用于排查模块和夸克的兼容问题。", false);
+  LinearLayout player = section(root, "播放器功能");
+  addSwitch(player, "cloud_play_hint", "隐藏网盘流畅播提示", "隐藏收藏至网盘流畅播放的推荐提示。");
+  unavailable(player, "画质音效相关实验性功能", "不可用。附件实现依赖会员或登录状态替换。");
+
+  LinearLayout security = section(root, "安全功能");
+  addSwitch(security, "url_security_diagnostics", "网址误拦截诊断", "记录扫描回调的结果类别。日志省略网址和域名。");
+  unavailable(security, "指定网站的安全例外管理", "不可用。尚未确认可安全限定到单个域名的例外接口。添加例外会降低该网站的拦截保护。");
+
+  LinearLayout web = section(root, "广告过滤");
+  addSwitch(web, "ad_dns", "已知广告域名过滤", "仅匹配已知广告规则，覆盖 Java DNS。");
+  addSwitch(web, "web_ads", "网页广告过滤", "仅匹配 Android WebView 的广告子资源请求。");
 
   Button reset = new Button(this);
   reset.setText("恢复默认");
@@ -69,7 +85,9 @@ public final class SettingsActivity extends Activity {
       .setMessage("清除自定义开关设置。")
       .setNegativeButton("取消", null)
       .setPositiveButton("恢复", (dialog, which) -> {
-       getSharedPreferences("flags", MODE_PRIVATE).edit().clear().apply();
+       LiteConfigProvider.preferences(this).edit().clear().apply();
+       LiteConfigProvider.migrate(this);
+       LiteConfigProvider.notifyChanged(this);
        render();
       }).show());
   root.addView(reset);
@@ -106,7 +124,7 @@ public final class SettingsActivity extends Activity {
   } else {
    card.addView(panelText("尚未收到夸克读取配置的记录", 13, MUTED));
   }
-  card.addView(panelText("在 LSPosed 启用模块并勾选夸克。更改设置后重新打开夸克。", 13, MUTED));
+  card.addView(panelText("在 LSPosed 启用模块并勾选夸克。已载入的卡片和菜单列表可能需要重新打开页面。", 13, MUTED));
   return card;
  }
 
@@ -121,7 +139,7 @@ public final class SettingsActivity extends Activity {
   return group;
  }
 
- private void addSwitch(LinearLayout group, String key, String title, String details, boolean fallback) {
+ private void addSwitch(LinearLayout group, String key, String title, String details) {
   LinearLayout row = new LinearLayout(this);
   row.setGravity(Gravity.CENTER_VERTICAL);
   row.setMinimumHeight(dp(64));
@@ -133,17 +151,21 @@ public final class SettingsActivity extends Activity {
   row.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));
   Switch toggle = new Switch(this);
   toggle.setContentDescription(title);
-  SharedPreferences prefs = getSharedPreferences("flags", MODE_PRIVATE);
-  toggle.setChecked(prefs.getBoolean(key, fallback));
+  SharedPreferences prefs = LiteConfigProvider.preferences(this);
+  toggle.setChecked(ConfigFlags.value(prefs.getAll(), key));
   toggle.setOnCheckedChangeListener((button, checked) -> {
-   SharedPreferences.Editor edit = prefs.edit().putBoolean(key, checked);
-   if ("plus".equals(key)) edit.putBoolean("voice", checked).putBoolean("camera", checked);
-   if ("swipe".equals(key)) edit.putBoolean("dots", checked);
-   edit.apply();
+   prefs.edit().putBoolean(key, checked).apply();
+   LiteConfigProvider.notifyChanged(this);
   });
   row.addView(toggle);
   group.addView(row);
  }
+ private void unavailable(LinearLayout group, String title, String details) {
+  TextView item = panelText(title + "\n" + details, 14, MUTED);
+  item.setPadding(dp(12), dp(12), dp(12), dp(12));
+  group.addView(item);
+ }
+
  private TextView label(String value,int size){
   TextView t=new TextView(this);t.setText(value);t.setTextSize(size);
   t.setTextColor(Color.rgb(34,40,52));t.setPadding(dp(4),dp(8),dp(4),dp(8));return t;

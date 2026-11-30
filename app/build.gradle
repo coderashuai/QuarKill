@@ -2,7 +2,7 @@ plugins { id 'com.android.application' }
 android {
     namespace 'dev.quark.kill'
     compileSdk 35
-    defaultConfig { applicationId 'dev.quark.kill.panel'; minSdk 26; targetSdk 28; versionCode 7; versionName '10.22.0.1195-alpha6' }
+    defaultConfig { applicationId 'dev.quark.kill.panel'; minSdk 26; targetSdk 28; versionCode 8; versionName '10.22.0.1195-integrated' }
     // LSPosed module distributed outside Google Play; preserve target SDK compatibility.
     lint { disable 'ExpiredTargetSdkVersion' }
     buildTypes { release { minifyEnabled false } }

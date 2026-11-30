@@ -22,31 +22,11 @@
 
 Quark Kill 旨在让夸克浏览器的界面更简洁。模块以 LSPosed/Xposed 的方式注入目标应用，在运行时调整特定控件的显示状态，**不需要修改或重新打包夸克 APK**。
 
-项目仍属于**实验性适配**。代码针对夸克 `com.quark.browser` 的部分内部类、方法及视图结构编写，主要参考版本为 **10.19.0.1165**；不同版本、设备及界面布局可能表现不同，**不保证所有功能都能生效**。
+当前目标为夸克 `com.quark.browser` **10.22.0.1195 Build 261127124124（ARM64）**。控制面板、功能范围和验证记录见 [集成验收报告](tests/integration-report.md)。
 
-## 主要功能
+总开关默认开启，功能子开关默认关闭。升级时按旧版有效设置初始化拆分后的开关，已保存的单项配置优先。模块控制面板提供恢复默认功能。已载入的导航、菜单和个人中心数据可能需要重新打开对应页面。
 
-设置界面目前提供以下分组和开关，**默认全部关闭**：
-
-| 分组 | 设置项 | 说明 |
-| --- | --- | --- |
-| 首页精简 | 隐藏搜索框小插件 | 尝试隐藏搜索框加号，并同步控制语音、相机入口 |
-| 首页精简 | 隐藏首页 AI 入口 | 尝试隐藏首页部分 AI 控件、悬浮入口 |
-| 首页精简 | 禁止左滑进入 AI | 拦截首页特定方向的滑动操作，并同步隐藏模式指示点 |
-| 搜索与菜单 | 隐藏小说／书城入口 | 尝试过滤相关工具栏、底部导航和快捷菜单项 |
-| 搜索与菜单 | 隐藏首页底栏网盘按钮 | 尝试隐藏底栏网盘或云盘入口 |
-| 广告与推广 | 禁止检测和谐网址（手动狗头） | 阻止根据监管部门规定以及投诉举报，此链接违反相关法律法规，禁止访问 |
-| 广告与推广 | 实验性网页请求过滤 | 尝试通过 Android `WebViewClient.shouldInterceptRequest` 过滤匹配域名的请求 |
-| 界面与维护 | 详细调试日志 | 为部分拦截事件开启附加诊断日志 |
-
-**功能边界：**
-
-- UI 精简依赖夸克内部类名、资源标识、布局及文本；应用更新后可能失效。
-- 域名过滤采用**固定规则**，不是完整的广告拦截规则引擎。
-- Java DNS Hook 不一定覆盖 Chromium/UC 内核自己的 DNS 解析路径。
-- `WebViewClient` 请求拦截不保证覆盖夸克的全部网页请求，更不能保证过滤所有广告。
-- 隐藏按钮不代表卸载、停用对应服务，也不保证彻底屏蔽 AI、小说、网盘等后台功能。
-- 配置修改后建议**强制停止并重新打开夸克**，确保相关界面重新初始化。
+网址诊断在 LSPosed 日志中记录扫描结果的数字代码，不记录域名、网址和重定向目标。受限的站点安全例外和画质音效实验功能在面板中标为不可用。
 
 ## 使用条件
 
@@ -55,7 +35,7 @@ Quark Kill 旨在让夸克浏览器的界面更简洁。模块以 LSPosed/Xposed
 - 目标应用包名为 **`com.quark.browser`** 的夸克浏览器。
 - 部分 LSPosed 环境可能需要允许旧版 Xposed 模块入口（项目使用 `assets/xposed_init`）。
 
-> **注意：** Android 系统最低版本与夸克兼容版本是两回事。主要参考的夸克版本为 10.19.0.1165，但实际支持范围尚未经过完整设备矩阵测试。
+> **注意：** Android 系统最低版本与夸克兼容版本是两回事。主要参考的夸克版本为 10.22.0.1195，但实际支持范围尚未经过完整设备矩阵测试。
 
 ## 安装与启用
 
@@ -77,7 +57,7 @@ Quark Kill 旨在让夸克浏览器的界面更简洁。模块以 LSPosed/Xposed
 
 ### 使用 GitHub Actions
 
-仓库自带 [`Build APK` 工作流](.github/workflows/build.yml)，在向 `main` / `master` 推送代码时触发，也支持在 Actions 页面手动运行。
+仓库自带 [`Build APK` 工作流](.github/workflows/build.yml)，在面向 `main` 的 Pull Request 上触发，也支持在 Actions 页面手动运行。
 
 工作流使用：
 
@@ -96,9 +76,11 @@ Quark Kill 旨在让夸克浏览器的界面更简洁。模块以 LSPosed/Xposed
 准备 **JDK 17、Android SDK 35、Build Tools 35.0.0 和 Gradle 8.10.2**，然后在项目根目录执行：
 
 ```bash
-gradle :app:compileDebugJavaWithJavac :app:lintDebug --stacktrace
-gradle :app:assembleDebug --stacktrace
+./gradlew :app:compileDebugJavaWithJavac :app:lintDebug --stacktrace
+./gradlew :app:assembleDebug --stacktrace
 ```
+
+Windows PowerShell 使用 `.\gradlew.bat` 执行相同任务。
 
 生成路径：
 
@@ -106,7 +88,7 @@ gradle :app:assembleDebug --stacktrace
 app/build/outputs/apk/debug/app-debug.apk
 ```
 
-也可以使用 Android Studio 打开项目并执行 **Build APK(s)**。本仓库当前构建方式使用系统安装的 `gradle` 命令；如果本地没有 Gradle Wrapper，请先安装适配版本的 Gradle。
+也可以使用 Android Studio 打开项目并执行 **Build APK(s)**。仓库自带 Gradle Wrapper 和发行包 SHA-256 校验。
 
 **构建说明：** 当前 `release` 配置为 `minifyEnabled false`，未开启 R8 代码混淆。上述命令生成的是用于安装测试的 **Debug APK**，不是面向应用商店的正式签名发行包。
 
@@ -127,7 +109,7 @@ build.gradle                            # Android Gradle Plugin 配置
 settings.gradle                         # 模块与依赖仓库配置
 ```
 
-模块自身包名为 `dev.quark.kill`，目标夸克包名为 `com.quark.browser`；请勿混淆。
+模块自身包名为 `dev.quark.kill.panel`，目标夸克包名为 `com.quark.browser`；请勿混淆。
 
 ## 常见问题
 

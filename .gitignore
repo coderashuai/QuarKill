@@ -1,6 +1,5 @@
 # Android / Gradle 编译产物
 .gradle/
-gradle/
 build/
 **/build/
 
