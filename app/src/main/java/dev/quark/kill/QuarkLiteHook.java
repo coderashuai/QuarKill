@@ -5,8 +5,6 @@ import android.os.Looper;
 import android.view.View;
 import android.view.MotionEvent;
 import android.app.Activity;
-import android.app.Dialog;
-import android.graphics.Rect;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
 import java.util.WeakHashMap;
@@ -29,109 +27,141 @@ import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
-/** Quark 10.19 experimental UI-only module. No entitlement, security or network bypass. */
+/** UI filters and diagnostics for Quark 10.22.0.1195. */
 public final class QuarkLiteHook implements IXposedHookLoadPackage {
     private static final String TARGET = "com.quark.browser";
     private static final AtomicInteger LOGS = new AtomicInteger();
-    private static final AtomicInteger PLUS_MISSES = new AtomicInteger();
     private static final AtomicInteger DNS_BLOCKS = new AtomicInteger();
     private static final AtomicInteger WEB_BLOCKS = new AtomicInteger();
-    private static final WeakHashMap<View, Boolean> SEARCH_BOX_GUARDS = new WeakHashMap<>();
-    private static final WeakHashMap<View, Boolean> AI_GUARDS = new WeakHashMap<>();
-    // Refresh at most once every 2 seconds so Settings changes reach Quark without
-    // a process restart while avoiding a ContentProvider IPC on each UI draw.
-    private static final java.util.concurrent.ConcurrentHashMap<String, Boolean> FLAGS = new java.util.concurrent.ConcurrentHashMap<>();
-    private static final java.util.concurrent.ConcurrentHashMap<String, Boolean> LAST_GOOD_FLAGS = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final AtomicInteger ERRORS = new AtomicInteger();
+    private static final AtomicInteger SCAN_EVENTS = new AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicBoolean INSTALLED =
+        new java.util.concurrent.atomic.AtomicBoolean();
+    private static final Object CONFIG_LOCK = new Object();
+    // The hooked Application is process-scoped.
+    private static volatile android.app.Application configContext;
+    private static volatile java.util.Map<String, Boolean> flags = java.util.Collections.emptyMap();
     private static volatile long flagsReadAt;
-    private static final AtomicInteger CONFIG_FAILURES = new AtomicInteger();
     private static final long CONFIG_REFRESH_MS = 5000L;
+
     private static boolean flag(String key) {
         long now = android.os.SystemClock.elapsedRealtime();
         if (flagsReadAt == 0 || now - flagsReadAt >= CONFIG_REFRESH_MS) {
-            synchronized (FLAGS) {
-                now = android.os.SystemClock.elapsedRealtime();
-                if (flagsReadAt == 0 || now - flagsReadAt >= CONFIG_REFRESH_MS) {
+            synchronized (CONFIG_LOCK) {
+                if (flagsReadAt == 0 || now - flagsReadAt >= CONFIG_REFRESH_MS)
                     refreshFlags();
-                    flagsReadAt = now;
-                }
             }
         }
-        if (Boolean.FALSE.equals(FLAGS.get("enabled"))) return false;
-        Boolean value = FLAGS.get(key);
-        if (value != null) return value;
-        Boolean previous = LAST_GOOD_FLAGS.get(key);
-        return previous != null && previous;
+        java.util.Map<String, Boolean> snapshot = flags;
+        return Boolean.TRUE.equals(snapshot.get("enabled")) && Boolean.TRUE.equals(snapshot.get(key));
     }
+
+    // Publish all switches together. A failed IPC leaves the module inactive until the next read.
     private static void refreshFlags() {
-        android.content.Context context = null;
+        android.content.Context context = configContext;
+        if (context == null) return;
+        java.util.Map<String, Boolean> next = new java.util.HashMap<>();
+        try (android.database.Cursor cursor = context.getContentResolver().query(
+                LiteConfigProvider.FLAGS_URI, ConfigFlags.KEYS, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst() &&
+                    cursor.getColumnCount() == ConfigFlags.KEYS.length) {
+                for (int i = 0; i < ConfigFlags.KEYS.length; i++)
+                    next.put(ConfigFlags.KEYS[i], cursor.getInt(i) != 0);
+            }
+        } catch (Throwable t) {
+            next.clear();
+            if (ERRORS.getAndIncrement() < 3)
+                XposedBridge.log("QuarkKill configuration read failed: " + t.getClass().getSimpleName());
+        }
+        flags = next;
+        flagsReadAt = android.os.SystemClock.elapsedRealtime();
+    }
+
+    private static void log(String message) {
+        boolean error = message.contains("failed") || message.contains("error") ||
+            message.contains("unavailable");
+        if ((error || flag("diagnostic")) && LOGS.incrementAndGet() <= 80)
+            XposedBridge.log("QuarkKill " + message);
+    }
+
+    // Checked registration confines each replacement to an exact DEX descriptor.
+    private static void hookExact(Class<?> owner, String name, Class<?> result,
+            XC_MethodHook callback, Class<?>... arguments) {
         try {
-            context = (android.content.Context) XposedHelpers.callStaticMethod(
-                XposedHelpers.findClass("android.app.ActivityThread", null), "currentApplication");
-        } catch (Throwable ignored) {}
-        if (context == null) {
-            try {
-                Object thread = XposedHelpers.callStaticMethod(
-                    XposedHelpers.findClass("android.app.ActivityThread", null), "currentActivityThread");
-                if (thread != null) context = (android.content.Context)
-                    XposedHelpers.callMethod(thread, "getSystemContext");
-            } catch (Throwable ignored) {}
-        }
-        android.content.SharedPreferences mirror = null;
-        if (context != null && TARGET.equals(context.getPackageName())) {
-            try {
-                mirror = context.getSharedPreferences("quarkkill_panel_cached_flags", 0);
-            } catch (Throwable t) {
-                if (CONFIG_FAILURES.getAndIncrement() < 3)
-                    XposedBridge.log("QuarkKill config mirror error: " + t);
-            }
-        }
-        boolean fetched = false;
-        if (context != null) {
-            try (android.database.Cursor cursor = context.getContentResolver().query(
-                    android.net.Uri.parse("content://" + LiteConfigProvider.AUTH + "/flags"),
-                    LiteConfigProvider.KEYS, null, null, null)) {
-                if (cursor != null && cursor.moveToFirst() &&
-                        cursor.getColumnCount() == LiteConfigProvider.KEYS.length) {
-                    android.content.SharedPreferences.Editor editor = null;
-                    for (int i = 0; i < LiteConfigProvider.KEYS.length; i++) {
-                        String key = LiteConfigProvider.KEYS[i];
-                        boolean value = cursor.getInt(i) != 0;
-                        FLAGS.put(key, value);
-                        LAST_GOOD_FLAGS.put(key, value);
-                        if (mirror != null && (!mirror.contains(key) ||
-                                mirror.getBoolean(key, false) != value)) {
-                            if (editor == null) editor = mirror.edit();
-                            editor.putBoolean(key, value);
-                        }
-                    }
-                    if (editor != null) editor.apply();
-                    fetched = true;
+            Method method = null;
+            for (Method candidate : owner.getDeclaredMethods()) {
+                if (name.equals(candidate.getName()) && candidate.getReturnType() == result &&
+                    java.util.Arrays.equals(arguments, candidate.getParameterTypes())) {
+                    method = candidate;
+                    break;
                 }
-            } catch (Throwable t) {
-                if (CONFIG_FAILURES.incrementAndGet() <= 3)
-                    XposedBridge.log("QuarkKill config batch read failed: " + t);
             }
-        }
-        if (!fetched) {
-            for (String key : LiteConfigProvider.KEYS) {
-                Boolean saved = null;
-                if (mirror != null && mirror.contains(key))
-                    saved = mirror.getBoolean(key, false);
-                if (saved == null) saved = LAST_GOOD_FLAGS.get(key);
-                if (saved != null) FLAGS.put(key, saved);
-            }
+            if (method == null) throw new NoSuchMethodException(name);
+            XposedBridge.hookMethod(method, callback);
+        } catch (Throwable t) {
+            log(owner.getName() + "#" + name + " unavailable " + t.getClass().getSimpleName());
         }
     }
-    private static void log(String s) {
-        // LSPosed logs only actual failures/errors, not routine hook or block events.
-        if ((s.contains("failed") || s.contains("error") || s.contains("unavailable")) &&
-            LOGS.incrementAndGet() <= 40)
-            XposedBridge.log("QuarkKill/2.4.1 " + s);
+
+    private static final class HiddenView {
+        final int visibility;
+        final java.util.Set<String> owners = new java.util.HashSet<>();
+        HiddenView(int visibility) { this.visibility = visibility; }
+    }
+    private static final WeakHashMap<View, HiddenView> HIDDEN_VIEWS = new WeakHashMap<>();
+
+    // Track only visibility changes made by this module so disabling a switch can undo them.
+    private static void hideView(View view, String key) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            view.post(() -> hideView(view, key));
+            return;
+        }
+        if (!flag(key)) return;
+        HiddenView state = HIDDEN_VIEWS.get(view);
+        if (state == null) {
+            if (view.getVisibility() == View.GONE) return;
+            state = new HiddenView(view.getVisibility());
+            HIDDEN_VIEWS.put(view, state);
+        }
+        state.owners.add(key);
+        if (view.getVisibility() != View.GONE) view.setVisibility(View.GONE);
+    }
+
+    private static void releaseView(View view, String key) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            view.post(() -> releaseView(view, key));
+            return;
+        }
+        HiddenView state = HIDDEN_VIEWS.get(view);
+        if (state == null || !state.owners.remove(key) || !state.owners.isEmpty()) return;
+        HIDDEN_VIEWS.remove(view);
+        if (view.getVisibility() == View.GONE) view.setVisibility(state.visibility);
+    }
+
+    private static void restoreViews() {
+        java.util.Iterator<java.util.Map.Entry<View, HiddenView>> iterator =
+            HIDDEN_VIEWS.entrySet().iterator();
+        java.util.List<Runnable> restores = new ArrayList<>();
+        while (iterator.hasNext()) {
+            java.util.Map.Entry<View, HiddenView> entry = iterator.next();
+            HiddenView state = entry.getValue();
+            state.owners.removeIf(key -> !flag(key));
+            if (!state.owners.isEmpty()) continue;
+            View view = entry.getKey();
+            iterator.remove();
+            if (view != null && view.getVisibility() == View.GONE)
+                restores.add(() -> view.setVisibility(state.visibility));
+        }
+        for (Runnable restore : restores) {
+            try { restore.run(); }
+            catch (Throwable t) { log("view restore failed " + t.getClass().getSimpleName()); }
+        }
     }
 
     @Override public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp) {
         if (!TARGET.equals(lp.packageName) || !TARGET.equals(lp.processName)) return;
-        // Successful injection is intentionally silent.
+        if (!INSTALLED.compareAndSet(false, true)) return;
+        installConfigObserver();
         hookToolbar(lp.classLoader);
         try {
             Class<?> novel = XposedHelpers.findClass(
@@ -139,7 +169,7 @@ public final class QuarkLiteHook implements IXposedHookLoadPackage {
             XposedBridge.hookAllConstructors(novel, new XC_MethodHook() {
                 @Override protected void afterHookedMethod(MethodHookParam param) {
                     if (!param.hasThrowable() && flag("novel") && param.thisObject instanceof View) {
-                        ((View) param.thisObject).setVisibility(View.GONE);
+                        hideView((View) param.thisObject, "novel");
                     }
                 }
             });
@@ -153,65 +183,85 @@ public final class QuarkLiteHook implements IXposedHookLoadPackage {
         hookLockedUiPreferences(lp.classLoader);
         hookAutomaticUpdatePrompt(lp.classLoader);
         hookHome(lp.classLoader);
-        hookActivityUi(lp.classLoader);
         hookSettingsEntry(lp.classLoader);
-        hookHomeAttach(lp.classLoader);
-        hookSearchBox(lp.classLoader);
+        hookSearchBar(lp.classLoader);
         hookNetwork();
         hookMainMenuRows(lp.classLoader);
-        hookMenuDialog();
-        hookQuickMenuWindows();
-        installConfigRecovery();
+        hookUrlDiagnostics(lp.classLoader);
     }
 
-    // Re-read settings after application initialization. Cold-start reads can fail
-    // before ActivityThread has an Application; existing UI is then reprocessed.
-    private static void installConfigRecovery() {
+    private static void installConfigObserver() {
+        hookExact(android.app.Application.class, "attach", void.class, new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam param) {
+                if (param.hasThrowable() || configContext != null) return;
+                android.app.Application context = (android.app.Application) param.thisObject;
+                if (!TARGET.equals(context.getPackageName())) return;
+                configContext = context;
+                Handler main = new Handler(Looper.getMainLooper());
+                try {
+                    context.getContentResolver().registerContentObserver(LiteConfigProvider.FLAGS_URI,
+                        false, new android.database.ContentObserver(null) {
+                            @Override public void onChange(boolean selfChange) {
+                                // Invalidate before scheduling view work on the main thread.
+                                synchronized (CONFIG_LOCK) { flagsReadAt = 0L; }
+                                main.post(() -> {
+                                    flag("enabled");
+                                    restoreViews();
+                                });
+                            }
+                        });
+                } catch (Throwable t) { log("configuration observer unavailable " + t); }
+            }
+        }, android.content.Context.class);
+    }
+
+    private static void hookUrlDiagnostics(ClassLoader loader) {
         try {
-            XposedHelpers.findAndHookMethod(android.app.Application.class, "onCreate", new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam param) {
-                    if (!(param.thisObject instanceof android.app.Application)) return;
-                    android.app.Application app = (android.app.Application) param.thisObject;
-                    if (!TARGET.equals(app.getPackageName())) return;
-                    new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                        flagsReadAt = 0L;
-                        flag(LiteConfigProvider.KEYS[0]);
-                    }, 400L);
+            String prefix = "com.ucpro.feature.urlsecurity.";
+            Class<?> manager = XposedHelpers.findClass(prefix + "UrlScanManager", loader);
+            Class<?> info = XposedHelpers.findClass(prefix + "model.UrlScanInfo", loader);
+            Class<?> callback = XposedHelpers.findClass(prefix + "a", loader);
+            java.lang.reflect.Field result = info.getField("result");
+            java.lang.reflect.Field subResult = info.getField("subResult");
+            java.lang.reflect.Field display = info.getField("displayType");
+            if (result.getType() != int.class || subResult.getType() != int.class ||
+                    display.getType() != int.class) throw new NoSuchFieldException("scan result codes");
+            hookExact(manager, "z", void.class, new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam p) throws IllegalAccessException {
+                    if (!flag("url_security_diagnostics") || SCAN_EVENTS.incrementAndGet() > 40) return;
+                    Object scan = p.args[1];
+                    // Record only numeric decision codes, never the URL, host or redirect.
+                    if (p.hasThrowable() || scan == null) {
+                        XposedBridge.log("QuarkKill URL scan: " +
+                            (p.hasThrowable() ? "callback failed" : "no result object"));
+                    } else {
+                        XposedBridge.log("QuarkKill URL scan: result=" + result.getInt(scan) +
+                            " subResult=" + subResult.getInt(scan) + " displayType=" + display.getInt(scan));
+                    }
                 }
-            });
-        } catch (Throwable t) { log("config recovery hook failed " + t); }
+            }, String.class, info, callback, boolean.class, boolean.class);
+        } catch (Throwable t) { log("URL diagnostics unavailable " + t); }
     }
 
     private static void hookToolbar(ClassLoader cl) {
         try {
             Class<?> toolbar = XposedHelpers.findClass("com.ucpro.feature.webwindow.HomeToolbar", cl);
-            int count = 0;
-            for (Method m : toolbar.getDeclaredMethods()) {
-                Class<?>[] p = m.getParameterTypes();
-                if (!"d".equals(m.getName()) || p.length != 2 ||
-                    !List.class.isAssignableFrom(p[0]) ||
-                    !(p[1] == boolean.class || p[1] == Boolean.class)) continue;
-                XposedBridge.hookMethod(m, new XC_MethodHook() {
-                    @Override protected void beforeHookedMethod(MethodHookParam param) {
-                        try {
-                            if (!(param.args[0] instanceof List)) return;
-                            ArrayList<Object> filtered = new ArrayList<>();
-                            for (Object item : (List<?>) param.args[0]) {
-                                String key = itemKey(item);
-                                log("toolbar item key=" + key + " class=" + (item == null ? "null" : item.getClass().getName()));
-                                if (("choice".equals(key) || "novel".equals(key) ||
-                                    "bookstore".equals(key)) && flag("novel") ||
-                                    "clouddrive".equals(key) && flag("cloud")) {
-                                    log("toolbar filtered " + key);
-                                } else filtered.add(item);
-                            }
-                            param.args[0] = filtered;
-                        } catch (Throwable t) { log("toolbar error " + t); }
+            hookExact(toolbar, "d", void.class, new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) {
+                    boolean novel = flag("novel"), cloud = flag("cloud");
+                    if ((!novel && !cloud) || !(param.args[0] instanceof List<?>)) return;
+                    List<?> items = (List<?>) param.args[0];
+                    List<Object> visible = new ArrayList<>(items.size());
+                    for (Object item : items) {
+                        String key = itemKey(item);
+                        if (novel && ("choice".equals(key) || "novel".equals(key) ||
+                                "bookstore".equals(key))) continue;
+                        if (cloud && "clouddrive".equals(key)) continue;
+                        visible.add(item);
                     }
-                });
-                count++;
-            }
-            log("toolbar methods=" + count);
+                    if (visible.size() != items.size()) param.args[0] = visible;
+                }
+            }, List.class, boolean.class);
         } catch (Throwable t) { log("toolbar class unavailable " + t); }
     }
 
@@ -223,14 +273,14 @@ public final class QuarkLiteHook implements IXposedHookLoadPackage {
             XposedBridge.hookAllConstructors(progress, new XC_MethodHook() {
                 @Override protected void afterHookedMethod(MethodHookParam param) {
                     if (!param.hasThrowable() && flag("summer_task")) {
-                        ((View) param.thisObject).setVisibility(View.GONE);
+                        hideView((View) param.thisObject, "summer_task");
                     }
                 }
             });
-            XposedHelpers.findAndHookMethod(progress, "onAttachedToWindow", new XC_MethodHook() {
+            hookExact(progress, "onAttachedToWindow", void.class, new XC_MethodHook() {
                 @Override protected void afterHookedMethod(MethodHookParam param) {
                     if (!param.hasThrowable() && flag("summer_task")) {
-                        ((View) param.thisObject).setVisibility(View.GONE);
+                        hideView((View) param.thisObject, "summer_task");
                     }
                 }
             });
@@ -239,20 +289,41 @@ public final class QuarkLiteHook implements IXposedHookLoadPackage {
 
     private static void hookCloudPlaybackHint(ClassLoader loader) {
         try {
-            Class<?> hint = XposedHelpers.findClass(
-                "com.ucpro.feature.video.player.view.NonBlockActionTipsView", loader);
-            XposedHelpers.findAndHookMethod(hint, "setTipsText", String.class, new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam param) {
-                    if (param.hasThrowable() || !flag("cloud_play_hint")) return;
-                    View view = (View) param.thisObject;
-                    int resource = view.getResources().getIdentifier(
-                        "video_save_to_cloud_tip", "string", TARGET);
-                    if (resource != 0 && view.getResources().getString(resource).equals(param.args[0])) {
-                        view.setVisibility(View.GONE);
-                    }
+            String video = "com.ucpro.feature.video.";
+            Class<?> center = XposedHelpers.findClass(
+                video + "player.manipulator.centermanipulator.PlayerCenterView", loader);
+            Class<?> entry = XposedHelpers.findClass(video + "cloudcms.entry.CloudEntryData", loader);
+            java.lang.reflect.Field action = center.getDeclaredField("C");
+            java.lang.reflect.Field weak = center.getDeclaredField("D");
+            if (!View.class.isAssignableFrom(action.getType()) ||
+                !View.class.isAssignableFrom(weak.getType())) throw new NoSuchFieldException("cloud prompt views");
+            action.setAccessible(true);
+            weak.setAccessible(true);
+            // Both methods are display-only variants selected by the buffering presenter.
+            hookCloudHintView(center, "C", action, entry);
+            hookCloudHintView(center, "B", weak, String.class);
+            XC_MethodHook releaseSharedBanner = new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) throws IllegalAccessException {
+                    View view = (View) action.get(param.thisObject);
+                    if (view != null) releaseView(view, "cloud_play_hint");
                 }
-            });
+            };
+            // The same view also hosts permission prompts and AV experiment messages.
+            hookExact(center, "A", void.class, releaseSharedBanner, boolean.class);
+            hookExact(center, "G", void.class, releaseSharedBanner, boolean.class);
+            hookExact(center, "s", void.class, releaseSharedBanner, boolean.class);
         } catch (Throwable t) { log("cloud playback hint hook unavailable " + t); }
+    }
+
+    private static void hookCloudHintView(Class<?> center, String method,
+            java.lang.reflect.Field viewField, Class<?> argument) {
+        hookExact(center, method, void.class, new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam param) throws IllegalAccessException {
+                if (param.hasThrowable() || !flag("cloud_play_hint")) return;
+                View view = (View) viewField.get(param.thisObject);
+                if (view != null) hideView(view, "cloud_play_hint");
+            }
+        }, argument);
     }
 
     private static void hookHomeModules(ClassLoader loader) {
@@ -265,86 +336,90 @@ public final class QuarkLiteHook implements IXposedHookLoadPackage {
                 "com.ucpro.feature.navigation.view.WidgetInfo", loader);
             Method displayTitle = widget.getMethod("getDisplayTitle");
             Method title = widget.getMethod("getTitle");
-            XposedHelpers.findAndHookMethod(adapter, "f", List.class, new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam param) {
-                    if (!flag("home_modules") || !(param.args[0] instanceof List<?>)) return;
-                    List<Object> visible = new ArrayList<>();
-                    for (Object item : (List<?>) param.args[0]) {
+            java.util.Set<String> bookTitles = new java.util.HashSet<>(java.util.Arrays.asList(
+                "书城", "小说", "书旗", "阅读"));
+            hookExact(adapter, "f", List.class, new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    boolean modules = flag("home_modules"), books = flag("novel");
+                    if ((!modules && !books) || param.hasThrowable() ||
+                            !(param.getResult() instanceof List<?>)) return;
+                    List<?> source = (List<?>) param.getResult();
+                    List<Object> visible = new ArrayList<>(source.size());
+                    for (Object item : source) {
                         try {
-                            if (widget.isInstance(item) &&
-                                (hiddenTitles.contains(displayTitle.invoke(item)) ||
-                                 hiddenTitles.contains(title.invoke(item)))) continue;
+                            if (widget.isInstance(item)) {
+                                Object display = displayTitle.invoke(item);
+                                Object name = title.invoke(item);
+                                if (modules && (hiddenTitles.contains(display) || hiddenTitles.contains(name))) continue;
+                                if (books && (bookTitles.contains(display) || bookTitles.contains(name))) continue;
+                            }
                         } catch (ReflectiveOperationException e) {
                             log("navigation title lookup failed " + e.getClass().getSimpleName());
                         }
                         visible.add(item);
                     }
-                    param.args[0] = visible;
+                    if (visible.size() != source.size()) param.setResult(visible);
                 }
-            });
+            }, List.class);
         } catch (Throwable t) { log("home module filter unavailable " + t); }
     }
 
+    private static String profileFlag(Object cmsKey) {
+        if (!(cmsKey instanceof String)) return null;
+        switch ((String) cmsKey) {
+            case "cms_user_center_bussiness_banner_config": return "profile_ads";
+            case "cms_user_center_welfare_config": return "profile_welfare";
+            case "cms_user_center_welfare_farm_new_config": return "profile_welfare_farm";
+            case "cms_quark_user_center_novel_card_enable": return "profile_novel";
+            default: return null;
+        }
+    }
+
     private static void hookProfileCards(ClassLoader loader) {
-        java.util.Set<String> cardConfigs = new java.util.HashSet<>(java.util.Arrays.asList(
-            "cms_user_center_bussiness_banner_config",
-            "cms_user_center_welfare_config",
-            "cms_user_center_welfare_farm_new_config"));
         try {
             Class<?> cms = XposedHelpers.findClass("com.uc.sdk.cms.d", loader);
             XC_MethodHook hideCards = new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam param) {
-                    if (cardConfigs.contains(param.args[0]) && flag("profile_cards")) {
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    String key = profileFlag(param.args[0]);
+                    if (param.hasThrowable() || key == null || !flag(key)) return;
+                    if (!"profile_novel".equals(key)) {
                         param.setResult("");
-                        android.util.Log.i("QuarkKillProfile", "Filtered card config: " + param.args[0]);
+                    } else if ("true".equalsIgnoreCase(String.valueOf(param.getResult()))) {
+                        param.setResult("false");
+                    } else if ("1".equals(param.getResult())) {
+                        param.setResult("0");
                     }
                 }
             };
-            XposedHelpers.findAndHookMethod(cms, "getDataConfigJson", String.class, hideCards);
-            XposedHelpers.findAndHookMethod(cms, "getOriginCMSDataJson", String.class, hideCards);
-            XposedHelpers.findAndHookMethod(cms, "getParamConfig", String.class, String.class,
-                new XC_MethodHook() {
-                    @Override protected void afterHookedMethod(MethodHookParam param) {
-                        if (param.hasThrowable() || !flag("profile_cards")) return;
-                        String key = (String) param.args[0];
-                        if (cardConfigs.contains(key)) {
-                            param.setResult("");
-                        } else if ("cms_quark_user_center_novel_card_enable".equals(key)) {
-                            Object value = param.getResult();
-                            if ("true".equalsIgnoreCase(String.valueOf(value))) param.setResult("false");
-                            else if ("1".equals(value)) param.setResult("0");
-                            else return;
-                        } else {
-                            return;
-                        }
-                        android.util.Log.i("QuarkKillProfile", "Filtered card config: " + key);
-                    }
-                });
+            hookExact(cms, "getDataConfigJson", String.class, hideCards, String.class);
+            hookExact(cms, "getOriginCMSDataJson", String.class, hideCards, String.class);
+            hookExact(cms, "getParamConfig", String.class, hideCards, String.class, String.class);
         } catch (Throwable t) { log("profile card filter unavailable " + t); }
     }
 
+    private static boolean lockedPreference(Object preference) {
+        if (!(preference instanceof String)) return false;
+        switch ((String) preference) {
+            case "setting_ai_task_setting": return flag("lock_ai_tasks");
+            case "setting_screenshot_tools_setting": return flag("lock_screenshot_tools");
+            case "setting_recent_navi_setting": return flag("lock_recent_navigation");
+            default: return false;
+        }
+    }
+
     private static void hookLockedUiPreferences(ClassLoader loader) {
-        java.util.Set<String> keys = new java.util.HashSet<>(java.util.Arrays.asList(
-            "setting_ai_task_setting", "setting_screenshot_tools_setting",
-            "setting_recent_navi_setting"));
         try {
             Class<?> preferences = XposedHelpers.findClass("mv3.a", loader);
-            XposedHelpers.findAndHookMethod(preferences, "a", String.class, boolean.class,
-                new XC_MethodHook() {
-                    @Override protected void beforeHookedMethod(MethodHookParam param) {
-                        if (keys.contains(param.args[0]) && flag("lock_ui_settings")) {
-                            param.setResult(false);
-                        }
-                    }
-                });
-            XposedHelpers.findAndHookMethod(preferences, "g", String.class, boolean.class,
-                new XC_MethodHook() {
-                    @Override protected void beforeHookedMethod(MethodHookParam param) {
-                        if (keys.contains(param.args[0]) && flag("lock_ui_settings")) {
-                            param.setResult(null);
-                        }
-                    }
-                });
+            hookExact(preferences, "a", boolean.class, new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) {
+                    if (lockedPreference(param.args[0])) param.setResult(false);
+                }
+            }, String.class, boolean.class);
+            hookExact(preferences, "g", void.class, new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) {
+                    if (lockedPreference(param.args[0])) param.setResult(null);
+                }
+            }, String.class, boolean.class);
         } catch (Throwable t) { log("settings lock hooks unavailable " + t); }
     }
 
@@ -353,12 +428,12 @@ public final class QuarkLiteHook implements IXposedHookLoadPackage {
             Class<?> controller = XposedHelpers.findClass(
                 "com.ucpro.feature.upgrade.UpgradeController", loader);
             Class<?> result = XposedHelpers.findClass("al3.c", loader);
-            XposedHelpers.findAndHookMethod(controller, "lambda$onCreate$0", int.class, result,
+            hookExact(controller, "lambda$onCreate$0", void.class,
                 new XC_MethodHook() {
                     @Override protected void beforeHookedMethod(MethodHookParam param) {
                         if (flag("update")) param.setResult(null);
                     }
-                });
+                }, int.class, result);
         } catch (Throwable t) { log("automatic upgrade prompt hook unavailable " + t); }
     }
 
@@ -376,133 +451,82 @@ public final class QuarkLiteHook implements IXposedHookLoadPackage {
     private static void hookHome(ClassLoader cl) {
         try {
             Class<?> home = XposedHelpers.findClass("com.ucpro.feature.homepage.HomePage", cl);
-            String[] getters = {"getVoiceIcon", "getCameraIcon", "getPickImageView",
-                "getAiAgentTaskFloatPanel", "getChatGuideV2BubbleView", "getDualModeWidget", "getDualModeIndicator"};
-            for (String name : getters) {
-                try {
-                    int count = XposedBridge.hookAllMethods(home, name, new XC_MethodHook() {
-                        @Override protected void afterHookedMethod(MethodHookParam param) {
-                            boolean isDots = name.equals("getDualModeIndicator") || name.equals("getDualModeWidget");
-                            String setting = isDots ? "dots" : (name.equals("getVoiceIcon") ? "voice" :
-                                (name.equals("getCameraIcon") || name.equals("getPickImageView") ? "camera" : "ai"));
-                            if (!flag(setting)) return;
-                            Object result = param.getResult();
-                            if (!(result instanceof View)) return;
-                            View v = (View) result;
-                            Runnable hide = () -> {
-                                try { v.setVisibility(View.GONE); if (name.equals("getDualModeIndicator") || name.equals("getDualModeWidget") ||
-                                name.equals("getVoiceIcon") || name.equals("getCameraIcon") ||
-                                name.equals("getPickImageView")) { v.setClickable(false); v.setEnabled(false); } }
-                                catch (Throwable t) { log(name + " hide failed " + t); }
-                            };
-                            if (name.equals("getDualModeIndicator") || name.equals("getDualModeWidget")) {
-                                if (Looper.myLooper() == Looper.getMainLooper()) guardAiView(v);
-                                else if (Looper.getMainLooper() != null)
-                                    new Handler(Looper.getMainLooper()).post(() -> guardAiView(v));
-                            }
-                            if (Looper.myLooper() == Looper.getMainLooper()) { if (flag(setting)) hide.run(); }
-                            else if (Looper.getMainLooper() != null)
-                                new Handler(Looper.getMainLooper()).post(() -> { if (flag(setting)) hide.run(); });
-                            
-                        }
-                    }).size();
-                    log("hook " + name + "=" + count);
-                } catch (Throwable t) { log("hook " + name + " failed " + t); }
-            }
-
-            try {
-                XposedBridge.hookAllMethods(home, "getNavigationView", new XC_MethodHook() {
-                    @Override protected void afterHookedMethod(MethodHookParam param) {
-                        if (!(param.getResult() instanceof View)) return;
+            hideHomeGetter(home, "getAiAgentTaskFloatPanel", "ai");
+            hideHomeGetter(home, "getChatGuideV2BubbleView", "ai");
+            // DualModeWidget is the mode switch button. Only hide the indicator.
+            hideHomeGetter(home, "getDualModeIndicator", "dots");
+            hookExact(home, "getNavigationView", View.class, new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    if (flag("cloud") && param.getResult() instanceof View) {
                         View nav = (View) param.getResult();
                         nav.post(() -> installBottomNavigation(nav));
-                        nav.postDelayed(() -> installBottomNavigation(nav), 500);
-                        nav.postDelayed(() -> installBottomNavigation(nav), 1400);
                     }
-                });
-                log("novel navigation hook installed");
-            } catch (Throwable t) { log("novel navigation hook failed " + t); }
-            try {
-                XposedBridge.hookAllMethods(home, "dispatchTouchEvent", new XC_MethodHook() {
-                    float x, y;
-                    boolean suppress;
-                    @Override protected void beforeHookedMethod(MethodHookParam param) {
-                        if (!flag("swipe") || param.args.length != 1 || !(param.args[0] instanceof MotionEvent)) return;
-                        MotionEvent e = (MotionEvent) param.args[0];
-                        switch (e.getActionMasked()) {
-                            case MotionEvent.ACTION_DOWN:
-                                x = e.getX(); y = e.getY(); suppress = false; break;
-                            case MotionEvent.ACTION_MOVE:
-                                float dx = e.getX() - x, dy = e.getY() - y;
-                                // Intercept before the pager reaches its drag threshold, avoiding a visible slide.
-                                // Do not intercept rightward gestures (browser back) or vertical scroll.
-                                float slop = 6f;
-                                if (!(slop > 0f) || slop > 20f) slop = 6f;
-                                if (dx < -slop && Math.abs(dx) > 1.15f * Math.abs(dy)) suppress = true;
-                                if (suppress) param.setResult(true);
-                                break;
-                            case MotionEvent.ACTION_UP:
-                                if (suppress) param.setResult(true);
-                                suppress = false; break;
-                            case MotionEvent.ACTION_CANCEL: suppress = false; break;
+                }
+            });
+            hookExact(home, "dispatchTouchEvent", boolean.class, new XC_MethodHook() {
+                final WeakHashMap<View, float[]> starts = new WeakHashMap<>();
+
+                @Override protected void beforeHookedMethod(MethodHookParam param) {
+                    View view = (View) param.thisObject;
+                    MotionEvent event = (MotionEvent) param.args[0];
+                    int action = event.getActionMasked();
+                    if (!flag("swipe") || event.getPointerCount() != 1) {
+                        starts.remove(view);
+                        return;
+                    }
+                    if (action == MotionEvent.ACTION_DOWN) {
+                        starts.put(view, new float[]{event.getX(), event.getY(), 0f});
+                        return;
+                    }
+                    float[] start = starts.get(view);
+                    if (start == null) return;
+                    if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL)
+                        starts.remove(view);
+                    if (start[2] != 0f) {
+                        param.setResult(true);
+                    } else if (action == MotionEvent.ACTION_MOVE) {
+                        float dx = event.getX() - start[0], dy = event.getY() - start[1];
+                        int slop = android.view.ViewConfiguration.get(view.getContext()).getScaledTouchSlop();
+                        if (dx < -slop && Math.abs(dx) > 1.15f * Math.abs(dy)) {
+                            start[2] = 1f;
+                            MotionEvent cancel = MotionEvent.obtain(event);
+                            cancel.setAction(MotionEvent.ACTION_CANCEL);
+                            param.setObjectExtra("quarkkill.touch_cancel", cancel);
+                            param.args[0] = cancel;
                         }
                     }
-                });
-                log("homepage early left-swipe suppression installed");
-            } catch (Throwable t) { log("homepage swipe hook failed " + t); }
+                }
+
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    Object cancel = param.getObjectExtra("quarkkill.touch_cancel");
+                    if (cancel instanceof MotionEvent) {
+                        ((MotionEvent) cancel).recycle();
+                        if (!param.hasThrowable()) param.setResult(true);
+                    }
+                }
+            }, MotionEvent.class);
         } catch (Throwable t) { log("homepage class unavailable " + t); }
     }
 
-    // Keep AI indicator/switch hidden across initial layout and subsequent UI redraws.
-    // Register once per View instance to avoid the high-frequency getter log loop.
-    private static void guardAiView(View v) {
-        if (!flag("dots") || AI_GUARDS.containsKey(v)) return;
-        AI_GUARDS.put(v, Boolean.TRUE);
-        v.setVisibility(View.GONE);
-        v.setClickable(false);
-        v.setEnabled(false);
-        v.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
-            @Override public void onViewAttachedToWindow(View view) {
-                view.post(() -> { if (view.getVisibility() != View.GONE) view.setVisibility(View.GONE); });
-            }
-            @Override public void onViewDetachedFromWindow(View view) {}
-        });
-        v.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
-            @Override public boolean onPreDraw() {
-                if (flag("dots") && v.getVisibility() != View.GONE) v.setVisibility(View.GONE);
-                return true;
-            }
-        });
-        log("home control lifecycle guard installed: " + v.getClass().getName());
-    }
-
-    private static void hideNovel(View v, int depth) {
-        if (!flag("novel") || v == null || depth > 18) return;
-        if (v instanceof TextView) {
-            CharSequence text = ((TextView) v).getText();
-            if (text != null && ("小说".contentEquals(text) || "书城".contentEquals(text))) {
-                View target = v;
-                if (v.getParent() instanceof View && ((View) v.getParent()).isClickable())
-                    target = (View) v.getParent();
-                target.setVisibility(View.GONE);
-                log("navigation novel shortcut hidden");
-                return;
-            }
+    private static void hideHomeGetter(Class<?> home, String name, String key) {
+        for (Method method : home.getDeclaredMethods()) {
+            if (!name.equals(method.getName()) || method.getParameterCount() != 0 ||
+                method.isBridge() || !View.class.isAssignableFrom(method.getReturnType())) continue;
+            hookExact(home, name, method.getReturnType(), new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    if (flag(key) && param.getResult() instanceof View)
+                        hideView((View) param.getResult(), key);
+                }
+            });
+            return;
         }
-        if (v instanceof ViewGroup) {
-            ViewGroup group = (ViewGroup) v;
-            for (int i = 0; i < group.getChildCount(); i++)
-                hideNovel(group.getChildAt(i), depth + 1);
-        }
+        log(home.getName() + "#" + name + " unavailable");
     }
-
-
-
 
     private static final WeakHashMap<View, Boolean> BOTTOM_NAV_OBSERVERS = new WeakHashMap<>();
 
     private static void installBottomNavigation(View nav) {
-        if (nav == null) return;
+        if (nav == null || !flag("cloud")) return;
         scanBottomNavigation(nav, 0);
         if (BOTTOM_NAV_OBSERVERS.containsKey(nav)) return;
         BOTTOM_NAV_OBSERVERS.put(nav, Boolean.TRUE);
@@ -510,7 +534,7 @@ public final class QuarkLiteHook implements IXposedHookLoadPackage {
     }
 
     private static void scanBottomNavigation(View v, int depth) {
-        if (v == null || depth > 18 || v instanceof WebView) return;
+        if (v == null || depth > 18 || v instanceof WebView || !flag("cloud")) return;
         String label = "";
         CharSequence cd = v.getContentDescription();
         if (cd != null) label = cd.toString().trim();
@@ -522,7 +546,7 @@ public final class QuarkLiteHook implements IXposedHookLoadPackage {
             "云盘".equals(label) || "clouddrive".equalsIgnoreCase(label)) {
             if (flag("cloud")) {
                 View target = bottomNavItem(v);
-                target.setVisibility(View.GONE);
+                hideView(target, "cloud");
             }
         }
 
@@ -544,136 +568,50 @@ public final class QuarkLiteHook implements IXposedHookLoadPackage {
         return current;
     }
 
-    // HomePage lifecycle is more reliable than MainActivity.onResume on cold start.
-    // Install a one-shot layout observer on the actual homepage view.
-
-    // Hide only the three action tiles within HomeAiSuperInputBox.
-    // The unlabeled plus tile is identified by its immediate sibling order
-    // relative to the resource-named voice and QR tiles, not absolute pixels.
-
-    // Find the already-created input box from the confirmed HomePage attach callback.
-    private static void installSearchBoxFromHome(View home) {
-        if (!(home instanceof ViewGroup)) return;
-        ViewGroup group = (ViewGroup) home;
-        for (int i = 0; i < group.getChildCount(); i++) {
-            View child = group.getChildAt(i);
-            if ("com.ucpro.feature.homepage.widget.HomeAiSuperInputBox".equals(
-                    child.getClass().getName())) {
-                log("search-box found from homepage child");
-                installSearchBoxGuard(child);
-                return;
-            }
-        }
-        home.postDelayed(() -> installSearchBoxFromHomeOnce(home), 250L);
-    }
-
-    private static void installSearchBoxFromHomeOnce(View home) {
-        if (!(home instanceof ViewGroup) || !home.isAttachedToWindow()) return;
-        ViewGroup group = (ViewGroup) home;
-        for (int i = 0; i < group.getChildCount(); i++) {
-            View child = group.getChildAt(i);
-            if ("com.ucpro.feature.homepage.widget.HomeAiSuperInputBox".equals(
-                    child.getClass().getName())) {
-                log("search-box found from homepage delayed child");
-                installSearchBoxGuard(child);
-                return;
-            }
-        }
-        log("search-box not found in homepage direct children");
-    }
-
-    private static void hookSearchBox(ClassLoader cl) {
+    private static void hookSearchBar(ClassLoader loader) {
         try {
-            Class<?> box = XposedHelpers.findClass(
-                "com.ucpro.feature.homepage.widget.HomeAiSuperInputBox", cl);
-            XposedBridge.hookAllMethods(box, "onAttachedToWindow", new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
-                    if (!(p.thisObject instanceof View)) return;
-                    View v = (View) p.thisObject;
-                    v.post(() -> installSearchBoxGuard(v));
-                }
-            });
-            log("search-box attach filter installed");
-        } catch (Throwable t) { log("search-box filter failed " + t); }
-    }
-
-    private static void installSearchBoxGuard(View box) {
-        if (!(box instanceof ViewGroup)) return;
-        if (SEARCH_BOX_GUARDS.containsKey(box)) return;
-        SEARCH_BOX_GUARDS.put(box, Boolean.TRUE);
-        hideSearchBoxActions((ViewGroup) box);
-        box.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, orr, ob) ->
-            hideSearchBoxActions((ViewGroup) v));
-        log("search-box lifecycle guard installed");
-    }
-
-    private static void hideSearchBoxActions(ViewGroup box) {
-        View voice = null, qr = null;
-        for (int i = 0; i < box.getChildCount(); i++) {
-            View child = box.getChildAt(i);
-            if (child.getId() == View.NO_ID) continue;
-            try {
-                String id = child.getResources().getResourceEntryName(child.getId());
-                if ("home_searchbar_voice_container".equals(id)) voice = child;
-                else if ("home_searchbar_qrcode_container".equals(id)) qr = child;
-            } catch (Throwable ignored) {}
-        }
-        // Only act if both exact resource identifiers are present.
-        if (voice == null || qr == null) return;
-        // Verified v2.0 tree: plus is the rightmost direct FrameLayout child
-        // with a direct ImageView. Do not depend on NO_ID or isClickable:
-        // either can change between the initial attach and pre-draw.
-        View plus = null;
-        int bestRight = Integer.MIN_VALUE;
-        for (int i = 0; i < box.getChildCount(); i++) {
-            View candidate = box.getChildAt(i);
-            if (candidate == voice || candidate == qr ||
-                !(candidate instanceof android.widget.FrameLayout)) continue;
-            ViewGroup group = (ViewGroup) candidate;
-            boolean directImage = false;
-            for (int j = 0; j < group.getChildCount(); j++) {
-                if (group.getChildAt(j) instanceof android.widget.ImageView) {
-                    directImage = true;
-                    break;
-                }
+            String homepage = "com.ucpro.feature.homepage.";
+            Class<?> home = XposedHelpers.findClass(homepage + "HomePage", loader);
+            Class<?> searchBar = XposedHelpers.findClass(homepage + "widget.AbsHomeSearchBar", loader);
+            Method getSearchBar = home.getDeclaredMethod("getSearchBar");
+            Method plus = searchBar.getDeclaredMethod("getAiPickSpeaker");
+            Method voice = searchBar.getDeclaredMethod("getMVoiceContainer");
+            Method camera = searchBar.getDeclaredMethod("getMCameraContainer");
+            Method nav = home.getDeclaredMethod("getNavigationView");
+            for (Method getter : new Method[]{getSearchBar, plus, voice, camera, nav}) {
+                if (!View.class.isAssignableFrom(getter.getReturnType()))
+                    throw new NoSuchMethodException(getter.getName());
+                getter.setAccessible(true);
             }
-            if (!directImage) continue;
-            // The search text wrapper is on the left. The plus tile is
-            // in the rightmost third, even after QR and voice disappear.
-            int right = candidate.getRight();
-            if (right > box.getWidth() * 2 / 3 && right > bestRight) {
-                plus = candidate;
-                bestRight = right;
-            }
-        }
-        if (plus != null) {
-            if (flag("plus")) keepSearchActionHidden(plus, "plus");
-        } else if (box.getWidth() > 0 && PLUS_MISSES.getAndIncrement() < 3) {
-            log("search-box plus candidate missing children=" + box.getChildCount()
-                + " width=" + box.getWidth());
-        }
-        if (flag("voice")) keepSearchActionHidden(voice, "voice");
-        if (flag("camera")) keepSearchActionHidden(qr, "qrcode");
+            // Resolve each control by its own accessor. In 1195 getPickImageView
+            // returns the search picker (the plus tile), rather than the camera.
+            hookExact(home, "onLayout", void.class, new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param)
+                        throws ReflectiveOperationException {
+                    if (param.hasThrowable() || !flag("enabled")) return;
+                    boolean hidePlus = flag("plus"), hideVoice = flag("voice"), hideCamera = flag("camera");
+                    if (hidePlus || hideVoice || hideCamera) {
+                        Object bar = getSearchBar.invoke(param.thisObject);
+                        if (searchBar.isInstance(bar)) {
+                            if (hidePlus) hideSearchControl(plus, bar, "plus");
+                            if (hideVoice) hideSearchControl(voice, bar, "voice");
+                            if (hideCamera) hideSearchControl(camera, bar, "camera");
+                        }
+                    }
+                    if (flag("cloud")) {
+                        View navigation = (View) nav.invoke(param.thisObject);
+                        if (navigation != null) installBottomNavigation(navigation);
+                    }
+                }
+            }, boolean.class, int.class, int.class, int.class, int.class);
+        } catch (Throwable t) { log("search-box filter unavailable " + t); }
     }
 
-    private static void keepSearchActionHidden(View v, String name) {
-        if (v.getVisibility() != View.GONE) {
-            v.setVisibility(View.GONE);
-            log("search-box action hidden: " + name);
-        }
-        if (v.isClickable()) v.setClickable(false);
-    }
-
-    private static void hookHomeAttach(ClassLoader cl) {
+    private static void hideSearchControl(Method getter, Object searchBar, String key) {
         try {
-            Class<?> home = XposedHelpers.findClass("com.ucpro.feature.homepage.HomePage", cl);
-            XposedBridge.hookAllMethods(home, "onAttachedToWindow", new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
-                    if (p.thisObject instanceof View)
-                        installSearchBoxFromHome((View) p.thisObject);
-                }
-            });
-        } catch (Throwable t) { log("homepage attach hook failed " + t); }
+            Object view = getter.invoke(searchBar);
+            if (view instanceof View) hideView((View) view, key);
+        } catch (Throwable t) { log("search-box " + key + " failed " + t.getClass().getSimpleName()); }
     }
 
     // Inject a single shortcut into Quark's native settings list, not the home page.
@@ -683,9 +621,10 @@ public final class QuarkLiteHook implements IXposedHookLoadPackage {
     private static void hookSettingsEntry(ClassLoader cl) {
         try {
             Class<?> main = XposedHelpers.findClass("com.ucpro.MainActivity", cl);
-            XposedBridge.hookAllMethods(main, "onResume", new XC_MethodHook() {
+            // MainActivity inherits onResume from Activity in 1195.
+            hookExact(Activity.class, "onResume", void.class, new XC_MethodHook() {
                 @Override protected void afterHookedMethod(MethodHookParam p) {
-                    if (!(p.thisObject instanceof Activity)) return;
+                    if (p.hasThrowable() || !main.isInstance(p.thisObject) || !flag("enabled")) return;
                     Activity activity = (Activity) p.thisObject;
                     View decor = activity.getWindow().getDecorView();
                     if (SETTINGS_WATCHERS.containsKey(activity)) return;
@@ -724,6 +663,12 @@ public final class QuarkLiteHook implements IXposedHookLoadPackage {
     }
 
     private static void insertSettingsShortcut(Activity activity, View decor) {
+        if (!flag("enabled")) {
+            View entry = decor.findViewById(SETTINGS_ENTRY_ID);
+            if (entry != null && entry.getParent() instanceof ViewGroup)
+                ((ViewGroup) entry.getParent()).removeView(entry);
+            return;
+        }
         try {
             // Both labels are required to avoid injecting into unrelated screens.
             View account = findExactLabel(decor, "账号与安全", 0);
@@ -763,8 +708,9 @@ public final class QuarkLiteHook implements IXposedHookLoadPackage {
             entry.setBackgroundResource(android.R.drawable.list_selector_background);
             entry.setOnClickListener(v -> {
                 try {
+                    if (!flag("enabled")) return;
                     android.content.Intent intent = new android.content.Intent();
-                    intent.setClassName("dev.quarklite", "dev.quarklite.SettingsActivity");
+                    intent.setClassName("dev.quark.kill.panel", "dev.quark.kill.SettingsActivity");
                     activity.startActivity(intent);
                 } catch (Throwable t) { log("settings entry launch failed " + t); }
             });
@@ -773,67 +719,10 @@ public final class QuarkLiteHook implements IXposedHookLoadPackage {
         } catch (Throwable t) { log("settings entry insertion failed " + t); }
     }
 
-    private static void hookActivityUi(ClassLoader cl) {
-        try {
-            Class<?> main = XposedHelpers.findClass("com.ucpro.MainActivity", cl);
-            XposedBridge.hookAllMethods(main, "onResume", new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
-                    if (!(p.thisObject instanceof Activity)) return;
-                    Activity a = (Activity) p.thisObject;
-                    View root = a.getWindow().getDecorView();
-                    installMenuGuard(root);
-                    // Refresh settings and re-apply filters after cold-start IPC races.
-                    for (long retry : new long[]{700L, 2200L, 4500L}) {
-                        root.postDelayed(() -> {
-                            if (a.isFinishing() || a.isDestroyed()) return;
-                            flagsReadAt = 0L;
-                            pruneUi(root, root.getHeight(), 0);
-                            hideNovelInMenu(root, 0);
-                        }, retry);
-                    }
-                    for (long delay : new long[]{450L, 1700L}) {
-                        root.postDelayed(() -> {
-                            try {
-                                if (!a.isFinishing() && !a.isDestroyed()) {
-                                    pruneUi(root, root.getHeight(), 0);
-                                }
-                            } catch (Throwable t) { log("ui prune error " + t); }
-                        }, delay);
-                    }
-                }
-            });
-            log("activity UI filter installed");
-        } catch (Throwable t) { log("activity UI filter unavailable " + t); }
-    }
-
-
-    private static void pruneUi(View v, int screenHeight, int depth) {
-        if (v == null || depth > 35 || screenHeight <= 0) return;
-        if (v instanceof android.webkit.WebView) return;
-        Rect rect = new Rect();
-        if (v.getGlobalVisibleRect(rect)) {
-            CharSequence description = v.getContentDescription();
-            String desc = description == null ? "" : description.toString().trim();
-            boolean bottom = rect.top > screenHeight * 0.79f;
-            if (bottom && (desc.equals("小说") || desc.equals("书城") ||
-                    desc.equals("语音搜索") || desc.equals("语音输入") ||
-                    desc.equals("语音"))) {
-                v.setVisibility(View.GONE);
-                log("accessibility-labeled UI hidden: " + desc);
-                return;
-            }
-        }
-        if (v instanceof ViewGroup) {
-            ViewGroup g = (ViewGroup) v;
-            if (hideTopPagerDots(g, screenHeight)) return;
-            for (int i = 0; i < g.getChildCount(); i++)
-                pruneUi(g.getChildAt(i), screenHeight, depth + 1);
-        }
-    }
-
     private static boolean blockedHost(String host) {
         if (host == null) return false;
         String h = host.toLowerCase(Locale.ROOT);
+        if (h.endsWith(".")) h = h.substring(0, h.length() - 1);
         return "doubleclick.net".equals(h) || h.endsWith(".doubleclick.net") ||
                "googlesyndication.com".equals(h) || h.endsWith(".googlesyndication.com") ||
                "googleadservices.com".equals(h) || h.endsWith(".googleadservices.com") ||
@@ -841,130 +730,37 @@ public final class QuarkLiteHook implements IXposedHookLoadPackage {
                "taboola.com".equals(h) || h.endsWith(".taboola.com") ||
                "outbrain.com".equals(h) || h.endsWith(".outbrain.com") ||
                "track.uc.cn".equals(h) ||
-               "sense-arrival.sm.cn".equals(h) ||
-               "vs2.gzct.u3.ucweb.com".equals(h);
+               "sense-arrival.sm.cn".equals(h);
     }
 
     private static void hookNetwork() {
-        // Best-effort: Java DNS resolution. Chromium's native resolver may bypass it.
-        try {
-            XposedBridge.hookAllMethods(InetAddress.class, "getAllByName", new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam p) {
-                    if (p.args.length > 0 && p.args[0] instanceof String &&
-                        flag("dns") && blockedHost((String) p.args[0])) {
-                        int hits=DNS_BLOCKS.incrementAndGet();
-                        if(hits<=10)log("blocked DNS " + p.args[0] + " count=" + hits);
-                        p.setThrowable(new UnknownHostException((String) p.args[0]));
-                    }
-                }
-            });
-            XposedBridge.hookAllMethods(InetAddress.class, "getByName", new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam p) {
-                    if (p.args.length > 0 && p.args[0] instanceof String &&
-                        flag("dns") && blockedHost((String) p.args[0])) {
-                        log("blocked DNS " + p.args[0]);
-                        p.setThrowable(new UnknownHostException((String) p.args[0]));
-                    }
-                }
-            });
-            log("tracking and common ad-domain DNS rules installed");
-        } catch (Throwable t) { log("DNS hook failed " + t); }
-
-        // Android WebViewClient callbacks; UC/Chromium custom clients may not use these.
-        try {
-            XposedBridge.hookAllMethods(WebViewClient.class, "shouldInterceptRequest",
-                new XC_MethodHook() {
-                    @Override protected void beforeHookedMethod(MethodHookParam p) {
-                        if (p.args.length < 2) return;
-                        android.net.Uri uri = null;
-                        if (p.args[1] instanceof WebResourceRequest)
-                            uri = ((WebResourceRequest) p.args[1]).getUrl();
-                        else if (p.args[1] instanceof String)
-                            uri = android.net.Uri.parse((String) p.args[1]);
-                        if (!flag("webads") || uri == null || !blockedHost(uri.getHost())) return;
-                        int hits=WEB_BLOCKS.incrementAndGet();
-                        if(hits<=10)log("blocked WebView request " + uri.getHost() + " count=" + hits);
-                        p.setResult(new WebResourceResponse("text/plain", "UTF-8",
-                            new ByteArrayInputStream(new byte[0])));
-                    }
-                });
-            log("WebView request filter installed");
-        } catch (Throwable t) { log("WebView filter failed " + t); }
-    }
-    // Homepage's two-dot AI pager indicator, identified by position and child geometry.
-    // This does not disable or replace the pager and never touches browser tabs.
-    private static boolean hideTopPagerDots(ViewGroup group, int height) {
-        if (!flag("dots") || group.getChildCount() != 2 || height <= 0) return false;
-        Rect outer = new Rect();
-        if (!group.getGlobalVisibleRect(outer)) return false;
-        int width = group.getResources().getDisplayMetrics().widthPixels;
-        if (width <= 0 || outer.centerY() < height * 0.065f ||
-            outer.centerY() > height * 0.22f ||
-            Math.abs(outer.centerX() - width / 2) > width * 0.16f ||
-            outer.width() > width * 0.24f || outer.height() > height * 0.045f) return false;
-        for (int i = 0; i < 2; i++) {
-            View dot = group.getChildAt(i);
-            if (dot == null || dot instanceof TextView ||
-                dot.getWidth() < 3 || dot.getWidth() > 48 ||
-                dot.getHeight() < 3 || dot.getHeight() > 48) return false;
-        }
-        group.setVisibility(View.GONE);
-        group.setClickable(false);
-        log("homepage two-dot indicator hidden");
-        return true;
-    }
-
-    private static final WeakHashMap<View, Boolean> MENU_GUARDS = new WeakHashMap<>();
-    private static void installMenuGuard(View decor) {
-        if (MENU_GUARDS.containsKey(decor)) return;
-        MENU_GUARDS.put(decor, Boolean.TRUE);
-        final int[] ticks = {0};
-        decor.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,oright,ob) -> {
-            if (++ticks[0] % 4 == 0) v.post(() -> hideNovelInMenu(v, 0));
-        });
-        log("quick-menu decor observer installed root=" + decor.getClass().getName());
-    }
-
-    // PopupWindow and custom WindowManager panels do not necessarily call Dialog.show().
-    // Observe newly attached window roots; diagnostics are limited to menu labels and classes.
-    private static void watchMenuWindow(View root, String source) {
-        if (root == null) return;
-        Runnable scan = () -> {
-            try {
-                installMenuGuard(root);
-                hideNovelInMenu(root, 0);
-            } catch (Throwable t) { log("menu-window scan failed " + t.getClass().getSimpleName()); }
+        // Native browser resolvers and clients may use different request paths.
+        XC_MethodHook dns = new XC_MethodHook() {
+            @Override protected void beforeHookedMethod(MethodHookParam p) {
+                String host = (String) p.args[0];
+                if (!flag("ad_dns") || !blockedHost(host)) return;
+                if (DNS_BLOCKS.incrementAndGet() <= 10) log("blocked known ad DNS host");
+                p.setThrowable(new UnknownHostException(host));
+            }
         };
-        root.post(scan);
-        root.postDelayed(scan, 300);
-        root.postDelayed(scan, 1000);
-    }
-    private static void hookQuickMenuWindows() {
-        try {
-            Class<?> impl = XposedHelpers.findClass("android.view.WindowManagerImpl", null);
-            XposedBridge.hookAllMethods(impl, "addView", new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
-                    if (p.args.length > 0 && p.args[0] instanceof View)
-                        watchMenuWindow((View)p.args[0], "window-add");
+        // getByName delegates to the same resolver on Android. Hook the public paths
+        // separately to cover both calls, with one hook per exact method.
+        hookExact(InetAddress.class, "getAllByName", InetAddress[].class, dns, String.class);
+        hookExact(InetAddress.class, "getByName", InetAddress.class, dns, String.class);
+        hookExact(WebViewClient.class, "shouldInterceptRequest", WebResourceResponse.class,
+            new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam p) {
+                    if (!flag("web_ads") || !(p.args[1] instanceof WebResourceRequest)) return;
+                    WebResourceRequest request = (WebResourceRequest) p.args[1];
+                    android.net.Uri uri = request.getUrl();
+                    if (request.isForMainFrame() || uri == null ||
+                        (!"https".equalsIgnoreCase(uri.getScheme()) &&
+                         !"http".equalsIgnoreCase(uri.getScheme())) || !blockedHost(uri.getHost())) return;
+                    if (WEB_BLOCKS.incrementAndGet() <= 10) log("blocked known ad WebView subresource");
+                    p.setResult(new WebResourceResponse("text/plain", "UTF-8",
+                        new ByteArrayInputStream(new byte[0])));
                 }
-            });
-            log("menu-window WindowManager hook installed");
-        } catch (Throwable t) { log("menu-window WindowManager hook failed " + t); }
-        try {
-            XposedBridge.hookAllMethods(android.widget.PopupWindow.class, "showAtLocation", new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
-                    android.widget.PopupWindow popup = (android.widget.PopupWindow)p.thisObject;
-                    watchMenuWindow(popup.getContentView(), "popup-at-location");
-                }
-            });
-            XposedBridge.hookAllMethods(android.widget.PopupWindow.class, "showAsDropDown", new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
-                    android.widget.PopupWindow popup = (android.widget.PopupWindow)p.thisObject;
-                    watchMenuWindow(popup.getContentView(), "popup-dropdown");
-                }
-            });
-            log("menu-window PopupWindow hooks installed");
-        } catch (Throwable t) { log("menu-window PopupWindow hook failed " + t); }
+            }, WebView.class, WebResourceRequest.class);
     }
 
     private static void hookMainMenuRows(ClassLoader loader) {
@@ -974,7 +770,7 @@ public final class QuarkLiteHook implements IXposedHookLoadPackage {
             Class<?> item = XposedHelpers.findClass("com.ucpro.feature.mainmenu.e", loader);
             Class<?> row = java.lang.reflect.Array.newInstance(item, 0).getClass();
             Method itemId = item.getMethod("k");
-            XposedHelpers.findAndHookMethod(panel, "d", row, new XC_MethodHook() {
+            hookExact(panel, "d", ViewGroup.class, new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam param) {
                     if (!(param.args[0] instanceof Object[]) || !flag("novel")) return;
                     Object[] items = (Object[]) param.args[0];
@@ -993,139 +789,21 @@ public final class QuarkLiteHook implements IXposedHookLoadPackage {
                     if (kept != items.length) {
                         param.args[0] = java.util.Arrays.copyOf(filtered, kept);
                         param.setObjectExtra("quarkkill.menu.kept", kept);
-                        android.util.Log.i("QuarkKillMenu", "Removed novel action before binding");
+                        log("removed novel action before binding");
                     }
                 }
 
                 @Override protected void afterHookedMethod(MethodHookParam param) {
                     Object kept = param.getObjectExtra("quarkkill.menu.kept");
                     Object result = param.getResult();
-                    if (!(kept instanceof Integer) || (Integer) kept <= 0 ||
+                    if (!flag("novel") || !(kept instanceof Integer) || (Integer) kept <= 0 ||
                         !(result instanceof ViewGroup)) return;
                     try {
                         XposedHelpers.callMethod(result, "setMaxItemCount", kept);
                     } catch (Throwable t) { log("menu row spacing failed " + t); }
                 }
-            });
+            }, row);
         } catch (Throwable t) { log("main menu row filter unavailable " + t); }
     }
 
-    private static void hookMenuDialog() {
-        try {
-            XposedBridge.hookAllMethods(Dialog.class, "show", new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
-                    if (!(p.thisObject instanceof Dialog)) return;
-                    Dialog dialog = (Dialog) p.thisObject;
-                    if (dialog.getWindow() == null) return;
-                    View root = dialog.getWindow().getDecorView();
-                    root.post(() -> { hideNovelInMenu(root, 0); });
-                    root.postDelayed(() -> { hideNovelInMenu(root, 0); }, 250);
-                    root.postDelayed(() -> { hideNovelInMenu(root, 0); }, 800);
-                    installMenuGuard(root);
-                }
-            });
-            log("quick-menu dialog hook installed");
-        } catch (Throwable t) { log("quick-menu dialog hook failed " + t); }
-    }
-
-    // Only hide a tile when its nearby menu labels confirm the exact quick-menu.
-    // Never scan WebViews or hide generic page content with the word "小说".
-    private static boolean isMenuLabel(String text) {
-        return "书签".equals(text) || "下载".equals(text) || "文件".equals(text) ||
-            "网盘".equals(text) || "刷新".equals(text) || "历史".equals(text) ||
-            "加入书签".equals(text) || "多窗口".equals(text) || "暗夜模式".equals(text) ||
-            "无痕".equals(text);
-    }
-    private static final WeakHashMap<ViewGroup, Boolean> MENU_COMPACTION = new WeakHashMap<>();
-    private static void installMenuCompaction(ViewGroup parent) {
-        if (!parent.getClass().getName().contains("HorizontalAverageLayout")) return;
-        if (MENU_COMPACTION.containsKey(parent)) return;
-        MENU_COMPACTION.put(parent, Boolean.TRUE);
-        final ViewGroup row = parent;
-        row.getViewTreeObserver().addOnPreDrawListener(() -> {
-            try {
-                int count = row.getChildCount();
-                if (count < 2 || count > 5 || row.getWidth() <= 0) return true;
-                // HorizontalAverageLayout reserves five evenly spaced slots.
-                // Keep the original item sizes, but center each surviving item
-                // in one of 'count' equally sized slots across the entire row.
-                float available = row.getWidth() - row.getPaddingLeft() - row.getPaddingRight();
-                if (available <= 0) return true;
-                float slot = available / count;
-                for (int i = 0; i < count; i++) {
-                    View child = row.getChildAt(i);
-                    if (child.getVisibility() == View.GONE || child.getWidth() <= 0) continue;
-                    float desiredLeft = row.getPaddingLeft() + slot * (i + .5f) - child.getWidth() / 2f;
-                    float translation = desiredLeft - child.getLeft();
-                    if (Math.abs(child.getTranslationX() - translation) > .5f)
-                        child.setTranslationX(translation);
-                }
-            } catch (Throwable ignored) {}
-            return true;
-        });
-        log("menu-compaction equal-spacing installed parent=" + row.getClass().getName());
-    }
-    private static final AtomicInteger MENU_LAYOUT_DIAGS = new AtomicInteger();
-    private static void hideNovelInMenu(View v, int depth) {
-        if (v == null || depth > 24 || v instanceof WebView) return;
-        if (!(v instanceof ViewGroup)) return;
-        ViewGroup group = (ViewGroup) v;
-        // The quick-menu grid contains the novel label and several sibling actions.
-        java.util.ArrayList<View> novelLabels = new java.util.ArrayList<>();
-        int neighbors = countMenuLabels(group, 0, novelLabels);
-        if (neighbors >= 3 && !novelLabels.isEmpty()) {
-            for (View label : novelLabels) {
-                View tile = findMenuTile(label, group);
-                if (tile != null && tile.getVisibility() != View.GONE) {
-                    tile.setVisibility(View.GONE);
-                    tile.setClickable(false);
-                    // Removing a child does not compact fixed-position grids; capture parent layout for a targeted fix.
-                    if (tile.getParent() instanceof ViewGroup) {
-                        ViewGroup parent = (ViewGroup) tile.getParent();
-                        if (flag("diagnostic") && MENU_LAYOUT_DIAGS.getAndIncrement() < 8) {
-                            ViewGroup.LayoutParams lp=tile.getLayoutParams();
-                            log("menu-layout parent=" + parent.getClass().getName() +
-                                " childCount=" + parent.getChildCount() + " index=" + parent.indexOfChild(tile) +
-                                " lp=" + (lp==null?"null":lp.getClass().getName()));
-                        }
-                        parent.removeView(tile);
-                        parent.requestLayout();
-                        installMenuCompaction(parent);
-                    }
-                    log("quick-menu shortcut compacted label=" + ((TextView)label).getText() + " class=" + tile.getClass().getName());
-                }
-            }
-            return;
-        }
-        for (int i = 0; i < group.getChildCount(); i++)
-            hideNovelInMenu(group.getChildAt(i), depth + 1);
-    }
-    private static int countMenuLabels(View v, int depth, java.util.List<View> novels) {
-        if (depth > 5 || v instanceof WebView || v.getVisibility() != View.VISIBLE) return 0;
-        if (v instanceof TextView) {
-            String label = String.valueOf(((TextView)v).getText()).trim();
-            if (("小说".equals(label) && flag("novel")) ||
-                ("壁纸".equals(label) || "主题壁纸".equals(label))) novels.add(v);
-            return isMenuLabel(label) ? 1 : 0;
-        }
-        int found = 0;
-        if (v instanceof ViewGroup) {
-            ViewGroup g = (ViewGroup)v;
-            for (int i=0;i<g.getChildCount();i++)
-                found += countMenuLabels(g.getChildAt(i),depth+1,novels);
-        }
-        return found;
-    }
-    private static View findMenuTile(View label, ViewGroup boundary) {
-        View current = label;
-        for (int i=0;i<5 && current.getParent() instanceof View;i++) {
-            View parent = (View)current.getParent();
-            if (parent == boundary) return current;
-            if (parent.isClickable()) return parent;
-            if (parent instanceof ViewGroup && ((ViewGroup)parent).getChildCount() > 5)
-                return current == label ? null : current;
-            current = parent;
-        }
-        return null;
-    }
 }
